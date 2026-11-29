@@ -1,0 +1,39 @@
+# Serves the portal: the static page, the state API under /api, and Prometheus'
+# read-only query endpoints under /prom. Settings come from .env (see .env.example).
+{
+	admin off
+}
+
+{$PORTAL_ADDRESS::80} {
+	encode zstd gzip
+
+	# Layout persistence (GET/PUT /api/state).
+	handle /api/* {
+		reverse_proxy api:8080
+	}
+
+	# Metric panels and link health query Prometheus through the portal's own origin
+	# (no CORS). Only the two read-only query endpoints get through.
+	handle_path /prom/* {
+		@not_query not path /api/v1/query /api/v1/query_range
+		respond @not_query "Not found" 404
+		reverse_proxy {$PROMETHEUS_URL:http://prometheus:9090} {
+			header_up Host {upstream_hostport}
+		}
+	}
+
+	# The seed: the discovery sidecar's output if it exists, otherwise config/seed.json.
+	handle /seed.json {
+		root * /srv
+		header Cache-Control "no-cache"
+		try_files /generated/seed.json /config/seed.json
+		file_server
+	}
+
+	# The page. Revalidated on every load (cheap: ETag/304), so edits show up immediately.
+	handle {
+		root * /srv/site
+		header Cache-Control "no-cache"
+		file_server
+	}
+}

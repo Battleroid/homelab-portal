@@ -1,0 +1,82 @@
+name: portal
+
+services:
+  # Caddy: serves site/, routes /api to the state API and /prom to Prometheus.
+  web:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    ports:
+      - "${PORTAL_PORT:-8080}:80"
+    environment:
+      PORTAL_ADDRESS: ${PORTAL_ADDRESS:-:80}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./site:/srv/site:ro
+      - ./config:/srv/config:ro
+      - seed:/srv/generated:ro
+      - caddy-data:/data
+    depends_on: [api]
+
+  # Stores the shared layout (state.json) in the `state` volume.
+  api:
+    image: python:3.15.2-alpine3.24
+    restart: unless-stopped
+    command: ["python3", "-u", "/app/server.py"]
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      STATE_DIR: /data
+    volumes:
+      - ./api:/app:ro
+      - state:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+
+  # One-shot: lets the unprivileged API write to a fresh `state` volume.
+  state-init:
+    image: python:3.15.2-alpine3.24
+    command: ["chown", "65534:65534", "/data"]
+    volumes:
+      - state:/data
+    restart: "no"
+
+  # Optional (`--profile discovery`): builds seed.json from config/seed.json plus your
+  # Docker containers' labels, every DISCOVER_INTERVAL seconds. See README.md.
+  discover:
+    profiles: [discovery]
+    image: python:3.15.2-alpine3.24
+    restart: unless-stopped
+    command: ["python3", "-u", "/app/discover.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Only talks to the Docker socket. Using DOCKER_HOST=tcp://... (a socket proxy)?
+    # Replace this with a network that can reach it.
+    network_mode: none
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      DOCKER_HOST: ${DOCKER_HOST:-unix:///var/run/docker.sock}
+      DISCOVER_INTERVAL: ${DISCOVER_INTERVAL:-30}
+      DISCOVER_REQUIRE_LABEL: ${DISCOVER_REQUIRE_LABEL:-false}
+      DISCOVER_INCLUDE_STOPPED: ${DISCOVER_INCLUDE_STOPPED:-true}
+      DISCOVER_SCHEME: ${DISCOVER_SCHEME:-https}
+    volumes:
+      - ./discover:/app:ro
+      - ./config:/config:ro
+      - seed:/out
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+volumes:
+  state:       # state.json (+ state.json.bak): the shared layout. The only thing worth backing up.
+  seed:        # seed.json written by `discover`
+  caddy-data:

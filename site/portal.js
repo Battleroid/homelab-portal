@@ -1,0 +1,1200 @@
+// Homelab portal. Static page; state is saved through /api/state (api/server.py),
+// metrics come from Prometheus via /prom (read-only query endpoints only).
+// seed.json (config/seed.json, or the one the discovery sidecar generates) provides the
+// services, default columns, panels, presets and a few settings (title, probe job).
+//
+// Data model (what /api/state stores; seed.json provides the defaults):
+//   columns   [{ id, title, tone, items: [linkId] }]   order of links per column
+//   hidden    [linkId]                                  hidden links stay in their column
+//   custom    { linkId: { name, url, mono } }           links added here
+//   overrides { serviceId: { name?, mono? } }           renamed seed services
+//   known     [serviceId]                               seed services already placed
+//   panels    [panel]                                   see PANEL_DEFAULTS / SLIDE_DEFAULTS
+
+const API = '/api/state';
+const PROM = '/prom/api/v1/';
+const CACHE_KEY = 'portal-state-cache';
+const THEME_KEY = 'portal-theme';
+const COL_TONES = ['teal', 'yellow', 'pink', 'purple'];
+const TILE_TONES = ['purple', 'surface', 'teal', 'yellow', 'pink'];
+const RANGES = ['15m', '1h', '6h', '24h', '7d', '30d'];
+const UNITS = [['', 'none'], ['%', '%'], ['bytes', 'bytes'], ['bytes/s', 'bytes/s'], ['bits/s', 'bits/s'], ['duration', 'duration'], ['°C', '°C'], ['W', 'W'], ['custom', 'custom…']];
+const REFRESHES = [10, 15, 30, 60, 300];
+// Panel size: w = share of the row (0.25 = a quarter), h = rows of ROW_PX. The desktop grid has
+// about one column per grid step (gridCols), and neither rows nor columns have gaps: each tile
+// keeps a GAP_PX right and bottom margin inside its cells, so its visible height is h*ROW_PX - GAP_PX.
+// Must match .tiles in portal.css. GRID_V marks layouts using these units (see reconcile).
+const ROW_PX = 8, GAP_PX = 16, GRID_V = 3;
+const MIN_WPX = 120, MIN_H = 15, MAX_H = 80;     // at least 120px wide; 104px .. 624px tall
+const PANEL_DEFAULTS = { kind: 'metric', title: '', tone: 'surface', xl: false, w: 0.25, h: 24, rotate: 6, refresh: 30, slides: [], filter: '' };
+const tilePx = h => h * ROW_PX - GAP_PX;
+
+// Grid step (layout modal → grid), for both directions. Heights snap so that height + gap is a
+// multiple of the step, which keeps panels of different heights aligned. Widths move one column
+// at a time, and a column is about one step wide (see gridCols).
+const SNAPS = [8, 16, 32, 64], SNAP_DEFAULT = 32;
+const snapPx = () => (state && SNAPS.includes(state.snap) ? state.snap : SNAP_DEFAULT);
+const isDesktop = () => matchMedia('(min-width: 901px)').matches;   // portal.css switches to 2 columns below
+// Columns on the desktop grid: about one per step, rounded to a multiple of 4 so that halves and
+// quarters always fill a row exactly. (.tiles is GAP_PX wider than the page to absorb the last margin.)
+function gridCols() {
+  const W = tilesEl.clientWidth || 1136;
+  return Math.max(4, Math.round(W / snapPx() / 4) * 4);
+}
+const colPx = cols => (tilesEl.clientWidth || 1136) / cols;
+// a share of the row -> whole columns, at least MIN_WPX wide
+function spanOf(w, cols) {
+  const min = Math.ceil((MIN_WPX + GAP_PX) / colPx(cols));
+  return Math.min(cols, Math.max(min, Math.round(w * cols)));
+}
+const shareOf = (span, cols) => Math.round(span / cols * 10000) / 10000;
+const widthPx = w => { const cols = gridCols(); return Math.round(spanOf(w, cols) * colPx(cols) - GAP_PX); };
+function snapH(h) {
+  const s = snapPx() / ROW_PX;   // rows per step
+  const lo = Math.ceil(MIN_H / s) * s, hi = Math.floor(MAX_H / s) * s;
+  return Math.min(hi, Math.max(lo, Math.round(h / s) * s));
+}
+// the heights a panel can snap to, plus its current one (it may predate the current step)
+const heightSteps = cur => [...new Set([...Array(MAX_H).keys()].map(i => snapH(i + 1)).concat(cur))].sort((a, b) => a - b);
+const SLIDE_DEFAULTS = { label: 'new metric', query: '', unit: '', decimals: '', scale: 1, chart: 'line', range: '1h', color: 1, baseline: '', delta: false };
+// Link health comes from blackbox_exporter probes whose `instance` label is the link's URL.
+// The job name is seed.settings.probe_job (default probe_https); set it to "" to turn probes off.
+let PROBE_JOB = 'probe_https';
+const PROBE_QUERY = () => `probe_success{job="${PROBE_JOB}"}`;
+const PROBE_DURATION = () => `probe_duration_seconds{job="${PROBE_JOB}"}`;
+const SLOW_PROBE_S = 2;
+
+// ---------------------------------------------------------------- helpers
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clone = o => JSON.parse(JSON.stringify(o));
+const uid = p => p + '-' + Math.random().toString(36).slice(2, 9);
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* private mode */ } },
+};
+const monoOf = n => String(n).replace(/[^A-Za-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean)
+  .map((w, i, a) => a.length > 1 ? w[0] : w.slice(0, 2)).join('').slice(0, 2).toLowerCase() || '··';
+const rangeSec = r => { const m = /^(\d+)([smhdw])$/.exec(r || '1h'); return m ? +m[1] * { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[m[2]] : 3600; };
+function hostOf(url) { try { return new URL(url).host; } catch (e) { return url; } }
+function shownUrl(url) { try { const u = new URL(url); return u.host + (u.pathname === '/' ? '' : u.pathname) + u.search; } catch (e) { return url; } }
+function safeUrl(v) {
+  v = String(v || '').trim();
+  if (!v) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v = 'https://' + v;
+  try { const u = new URL(v); return /^https?:$/.test(u.protocol) && u.host ? u.href : null; } catch (e) { return null; }
+}
+
+// ---------------------------------------------------------------- state + persistence
+let seed = null;
+let state = null;
+let etag = null;
+let saveTimer = null;
+let dirty = false;
+const seedById = new Map();
+
+// A locked layout can't be edited (shared: it's part of the saved state) until it's unlocked.
+const locked = () => !!(state && state.locked);
+function applyLock() {
+  document.body.classList.toggle('is-locked', locked());
+  $$('.lock [data-lock]').forEach(b => b.setAttribute('aria-pressed', String((b.dataset.lock === '1') === locked())));
+  if (locked()) $$('.hl-col__form').forEach(f => f.remove());
+}
+function setLocked(on) {
+  if (!state || on === locked()) return;
+  state.locked = on;
+  if (on && modal.open) closeModal();
+  applyLock();
+  save();
+}
+
+function freshState() {
+  const cols = seed.columns.map(c => ({ id: c.id, title: c.title, tone: c.tone, items: [] }));
+  return { v: 1, grid: GRID_V, snap: SNAP_DEFAULT, locked: false, columns: cols, hidden: [], custom: {}, overrides: {}, known: [], panels: clone(seed.panels || []) };
+}
+
+// Bring a saved (or fresh) state in line with the current seed. Returns true if it changed.
+function reconcile(s) {
+  let changed = false;
+  for (const k of ['columns', 'hidden', 'known', 'panels']) if (!Array.isArray(s[k])) { s[k] = []; changed = true; }
+  for (const k of ['custom', 'overrides']) if (!s[k] || typeof s[k] !== 'object') { s[k] = {}; changed = true; }
+  if (!s.columns.length) { s.columns = freshState().columns; changed = true; }
+  s.columns.forEach(c => { if (!Array.isArray(c.items)) c.items = []; if (!c.id) c.id = uid('c'); });
+  const exists = id => seedById.has(id) || id in s.custom;
+  // drop links no longer in the seed (custom links are kept)
+  s.columns.forEach(c => { const n = c.items.filter(exists); if (n.length !== c.items.length) { c.items = n; changed = true; } });
+  const placed = new Set(s.columns.flatMap(c => c.items));
+  const keepKnown = s.known.filter(id => seedById.has(id));
+  if (keepKnown.length !== s.known.length) { s.known = keepKnown; changed = true; }
+  s.hidden = s.hidden.filter(id => placed.has(id));
+  // new services from the seed go to their group's column (or the first one)
+  for (const svc of seed.services) {
+    if (s.known.includes(svc.id)) continue;
+    if (!placed.has(svc.id)) (s.columns.find(c => c.id === svc.group) || s.columns[0]).items.push(svc.id);
+    s.known.push(svc.id);
+    changed = true;
+  }
+  if (s.grid !== GRID_V) {
+    // Older layouts, converted to the same visible size: grid 2 had w in 12ths; before that,
+    // 4 columns × 80px rows with 16px gaps (or just `wide`).
+    s.panels.forEach(p => {
+      if (!p || typeof p !== 'object') return;
+      if (s.grid === 2) { p.w = (+p.w || 3) / 12; return; }
+      const w = p.w || (p.wide ? 2 : 1), h = p.h || 2;
+      p.w = w / 4;
+      p.h = Math.round((h * 80 + (h - 1) * 16 + GAP_PX) / ROW_PX);
+    });
+    s.grid = GRID_V;
+    changed = true;
+  }
+  s.locked = s.locked === true;
+  if (!SNAPS.includes(s.snap)) { s.snap = SNAP_DEFAULT; changed = true; }
+  s.panels = s.panels.filter(p => p && typeof p === 'object').map(normPanel);
+  return changed;
+}
+
+function normPanel(p) {
+  const out = Object.assign({}, PANEL_DEFAULTS, p);
+  if (!out.id) out.id = uid('p');
+  if (!TILE_TONES.includes(out.tone)) out.tone = 'surface';
+  delete out.wide;
+  out.w = Math.min(1, Math.max(0.05, +out.w || PANEL_DEFAULTS.w));
+  out.h = Math.min(MAX_H, Math.max(MIN_H, Math.round(+out.h) || PANEL_DEFAULTS.h));
+  out.slides = (Array.isArray(out.slides) ? out.slides : []).map(sl => Object.assign({}, SLIDE_DEFAULTS, sl));
+  if (out.kind === 'metric' && !out.slides.length) out.slides = [Object.assign({}, SLIDE_DEFAULTS)];
+  return out;
+}
+
+function setSaveState(text, kind) {
+  const el = $('#savestate');
+  el.textContent = text;
+  el.parentElement.dataset.state = kind || '';
+}
+
+function save() {
+  dirty = true;
+  store.set(CACHE_KEY, state);
+  setSaveState('saving…');
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flush, 400);
+}
+
+async function flush() {
+  clearTimeout(saveTimer);
+  if (!dirty) return;
+  const headers = { 'Content-Type': 'application/json' };
+  if (etag) headers['If-Match'] = etag; else headers['If-None-Match'] = '*';
+  let r;
+  try {
+    const body = JSON.stringify(state);
+    // keepalive lets a save started by closing the tab finish (browsers cap it at 64 KB)
+    r = await fetch(API, { method: 'PUT', headers, body, keepalive: body.length < 60000 });
+  } catch (e) {
+    setSaveState('offline · kept in this browser, retrying', 'error');
+    saveTimer = setTimeout(flush, 15000);
+    return;
+  }
+  if (r.ok) {
+    etag = r.headers.get('ETag');
+    dirty = false;
+    setSaveState('saved');
+  } else if (r.status === 412) {
+    // Changed in another tab or device: take theirs, so nothing is silently overwritten.
+    await loadRemote();
+    dirty = false;
+    renderAll();
+    setSaveState('changed elsewhere · reloaded that version', 'error');
+  } else {
+    let msg = 'http ' + r.status;
+    try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
+    setSaveState('not saved · ' + msg, 'error');
+  }
+}
+
+async function loadRemote() {
+  const r = await fetch(API, { cache: 'no-store' });
+  if (r.status === 404) { etag = null; return null; }
+  if (!r.ok) throw new Error('state api: http ' + r.status);
+  etag = r.headers.get('ETag');
+  state = await r.json();
+  return state;
+}
+
+async function boot() {
+  try {
+    const r = await fetch('seed.json', { cache: 'no-cache' });
+    seed = await r.json();
+  } catch (e) {
+    $('#cols').innerHTML = '<p class="note" data-state="error">could not load seed.json</p>';
+    return;
+  }
+  seed.services = Array.isArray(seed.services) ? seed.services : [];
+  seed.columns = Array.isArray(seed.columns) && seed.columns.length ? seed.columns : [{ id: 'apps', title: 'apps', tone: 'teal' }];
+  seed.services.forEach(s => { if (!s.id) s.id = s.url; seedById.set(s.id, s); });
+  const settings = seed.settings || {};
+  if (typeof settings.probe_job === 'string') PROBE_JOB = settings.probe_job.replace(/["\\]/g, '');
+  if (settings.title) { document.title = settings.title; $('.head .hl-title').textContent = settings.title; }
+  let online = true;
+  try {
+    if (!(await loadRemote())) state = store.get(CACHE_KEY) || freshState();
+  } catch (e) {
+    online = false;
+    state = store.get(CACHE_KEY) || freshState();
+  }
+  const changed = reconcile(state);
+  renderAll();
+  if (!online) setSaveState('offline · showing this browser\'s copy', 'error');
+  else if (changed || !etag) save();
+  else setSaveState('saved');
+  if (PROBE_JOB) {
+    refreshProbes();
+    setInterval(refreshProbes, 60000);
+  }
+}
+
+// ---------------------------------------------------------------- links
+function linkOf(id) {
+  const s = seedById.get(id);
+  if (s) {
+    const o = state.overrides[id] || {};
+    return { id, name: o.name || s.name, mono: o.mono || s.mono || monoOf(o.name || s.name), url: s.url, source: s.source || s.stack || 'seed.json', probed: !!PROBE_JOB && s.probed !== false, custom: false };
+  }
+  const c = state.custom[id];
+  return c ? { id, name: c.name, mono: c.mono || monoOf(c.name), url: c.url, probed: false, custom: true } : null;
+}
+
+const colsEl = $('#cols');
+
+function linkHTML(l) {
+  const st = linkStatus(l);
+  return `<li draggable="true" data-id="${esc(l.id)}" data-search="${esc((l.name + ' ' + shownUrl(l.url)).toLowerCase())}">` +
+    `<a class="hl-link" href="${esc(l.url)}">` +
+    `<span class="hl-link__mono">${esc(l.mono)}</span>` +
+    `<span><span class="hl-link__name">${esc(l.name)}</span><span class="hl-link__host">${esc(shownUrl(l.url))}</span></span>` +
+    `<span class="hl-status hl-status--glyph" data-state="${st.state}" title="${esc(st.title)}">${esc(st.title)}</span>` +
+    `</a><button class="act" type="button" data-act="edit-link" aria-label="Edit ${esc(l.name)}">…</button></li>`;
+}
+
+function renderCols() {
+  const hidden = new Set(state.hidden);
+  colsEl.innerHTML = state.columns.map((c, i) => {
+    const links = c.items.filter(id => !hidden.has(id)).map(linkOf).filter(Boolean);
+    return `<section class="hl-col" data-tone="${esc(COL_TONES.includes(c.tone) ? c.tone : 'teal')}" data-i="${i}">` +
+      `<header class="hl-col__head"><button type="button" data-act="edit-col" aria-label="Edit column ${esc(c.title)}">${esc(c.title)}</button>` +
+      `<span class="hl-col__tail"><button class="hl-col__plus" type="button" data-act="add-link" aria-label="Add a link to ${esc(c.title)}" title="add link">+</button>` +
+      `<span class="hl-col__count">${links.length}</span></span></header>` +
+      `<ul class="hl-links">${links.map(linkHTML).join('')}</ul></section>`;
+  }).join('');
+  $('#showhidden').textContent = 'hidden · ' + state.hidden.length;
+  filter();
+}
+
+// The DOM order after a drag becomes the saved order. Hidden links keep their column.
+function readCols() {
+  const hidden = new Set(state.hidden);
+  $$('.hl-col', colsEl).forEach((sec, i) => {
+    const col = state.columns[i];
+    const shown = $$('.hl-links > li', sec).map(li => li.dataset.id);
+    col.items = shown.concat(col.items.filter(id => hidden.has(id)));
+  });
+  // a link dragged out of a column must not stay listed there as hidden
+  const seen = new Set();
+  state.columns.forEach(c => { c.items = c.items.filter(id => !seen.has(id) && seen.add(id)); });
+  save();
+}
+
+let dragLi = null;
+colsEl.addEventListener('dragstart', e => {
+  const li = e.target.closest('.hl-links > li');
+  if (!li) return;
+  if (locked()) { e.preventDefault(); return; }
+  dragLi = li;
+  li.classList.add('is-dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  try { e.dataTransfer.setData('text/plain', li.dataset.id); } catch (err) { /* old browsers */ }
+});
+colsEl.addEventListener('dragover', e => {
+  const ul = e.target.closest('.hl-links');
+  if (!dragLi || !ul) return;
+  e.preventDefault();
+  $$('.is-over', colsEl).forEach(x => x !== ul && x.classList.remove('is-over'));
+  ul.classList.add('is-over');
+  const after = [...ul.children].filter(c => c !== dragLi).find(c => { const r = c.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; });
+  ul.insertBefore(dragLi, after || null);
+});
+colsEl.addEventListener('drop', e => e.preventDefault());
+colsEl.addEventListener('dragend', () => {
+  if (!dragLi) return;
+  dragLi.classList.remove('is-dragging');
+  dragLi = null;
+  $$('.is-over', colsEl).forEach(x => x.classList.remove('is-over'));
+  readCols();
+  renderCols();
+});
+
+colsEl.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b || locked()) return;
+  const sec = b.closest('.hl-col'), ci = +sec.dataset.i;
+  if (b.dataset.act === 'edit-link') { e.preventDefault(); openLinkModal(b.closest('li').dataset.id); }
+  if (b.dataset.act === 'edit-col') openColumnModal(ci);
+  if (b.dataset.act === 'add-link') inlineAdd(b, ci);
+});
+
+// The header's "+" opens a name + address form at the bottom of the column.
+function inlineAdd(btn, ci) {
+  const sec = btn.closest('.hl-col');
+  const open = $('.hl-col__form', sec);
+  if (open) { open.n.focus(); return; }
+  const f = document.createElement('form');
+  f.className = 'hl-col__form';
+  f.innerHTML = '<input name="n" placeholder="name" aria-label="Name" required><input name="u" placeholder="app.example.lan" aria-label="Address" required><button type="submit">add</button>';
+  sec.appendChild(f);
+  f.n.focus();
+  const cancel = () => { if (f.isConnected) f.remove(); };
+  f.addEventListener('keydown', ev => { if (ev.key === 'Escape') { ev.stopPropagation(); cancel(); btn.focus(); } });
+  f.addEventListener('focusout', () => setTimeout(() => { if (f.isConnected && !f.contains(document.activeElement)) cancel(); }, 0));
+  f.addEventListener('submit', ev => {
+    ev.preventDefault();
+    const name = f.n.value.trim(), url = safeUrl(f.u.value);
+    if (!name) { f.n.focus(); return; }
+    if (!url) { f.u.setCustomValidity('an http(s) address, e.g. nas.lan or https://192.168.1.1'); f.u.reportValidity(); return; }
+    const id = uid('l');
+    state.custom[id] = { name, url };
+    state.columns[ci].items.push(id);
+    save();
+    renderCols();
+    $(`.hl-col[data-i="${ci}"] .hl-col__plus`, colsEl).focus();
+  });
+  f.u.addEventListener('input', () => f.u.setCustomValidity(''));
+}
+
+// ---------------------------------------------------------------- search
+const q = $('#q'), nomatch = $('#nomatch');
+function filter() {
+  const v = q.value.trim().toLowerCase();
+  let shown = 0;
+  $$('.hl-links > li', colsEl).forEach(li => {
+    const hit = !v || li.dataset.search.includes(v);
+    li.hidden = !hit;
+    if (hit) shown++;
+  });
+  nomatch.hidden = shown > 0 || !v;
+}
+q.addEventListener('input', filter);
+q.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { const a = $('.hl-links > li:not([hidden]) a', colsEl); if (a) a.focus(); }
+  if (e.key === 'Escape') { q.value = ''; filter(); q.blur(); }
+});
+
+// ---------------------------------------------------------------- prometheus
+async function prom(path, params, signal) {
+  const r = await fetch(PROM + path + '?' + new URLSearchParams(params), { signal, cache: 'no-store' });
+  let j = null;
+  try { j = await r.json(); } catch (e) { /* not json */ }
+  if (!r.ok || !j || j.status !== 'success') throw new Error((j && j.error) || 'prometheus: http ' + r.status);
+  return j.data;
+}
+
+// One number (first series) plus, if wanted, its history over the slide's range.
+async function evalSlide(sl, signal) {
+  if (!sl.query.trim()) throw new Error('no query');
+  const scale = Number(sl.scale) || 1;
+  const wantRange = sl.chart !== 'none' || sl.delta;
+  const now = Date.now() / 1000, span = rangeSec(sl.range);
+  const [inst, rng] = await Promise.all([
+    prom('query', { query: sl.query }, signal),
+    wantRange ? prom('query_range', { query: sl.query, start: now - span, end: now, step: Math.max(15, Math.round(span / 48)) }, signal) : null,
+  ]);
+  let value = null, n = 0;
+  if (inst.resultType === 'scalar') { value = +inst.result[1]; n = 1; }
+  else if (inst.resultType === 'vector') { n = inst.result.length; if (n) value = +inst.result[0].value[1]; }
+  else throw new Error('query must return a number or an instant vector');
+  const series = rng && rng.result.length ? rng.result[0].values.map(v => +v[1] * scale).filter(Number.isFinite) : [];
+  if (value !== null) value *= scale;
+  const delta = sl.delta && series.length > 1 ? series[series.length - 1] - series[0] : null;
+  return { value, series, delta, n };
+}
+
+// ---------------------------------------------------------------- formatting
+const PREFIX = ['', 'K', 'M', 'G', 'T', 'P', 'E'];
+function si(v) { let i = 0; while (Math.abs(v) >= 1000 && i < PREFIX.length - 1) { v /= 1000; i++; } return [v, PREFIX[i]]; }
+function num(v, d) {
+  if (d === '' || d === null || d === undefined || Number.isNaN(+d)) { const a = Math.abs(v); d = a >= 100 ? 0 : a >= 10 ? 1 : 2; }
+  return (+v).toFixed(Math.max(0, Math.min(6, +d)));
+}
+// -> [number text, unit text]
+function fmt(v, sl) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return ['—', ''];
+  const u = sl.unit === 'custom' ? (sl.customUnit || '') : sl.unit, d = sl.decimals;
+  if (u === 'bytes') { const [x, p] = si(v); return [num(x, d), p + 'B']; }
+  if (u === 'bytes/s') { const [x, p] = si(v); return [num(x, d), p + 'B/s']; }
+  if (u === 'bits/s') { const [x, p] = si(v * 8); return [num(x, d), p.toLowerCase() + 'b/s']; }
+  if (u === 'duration') {
+    const a = Math.abs(v);
+    const [div, s] = a >= 86400 ? [86400, 'd'] : a >= 3600 ? [3600, 'h'] : a >= 60 ? [60, 'm'] : [1, 's'];
+    return [num(v / div, d === '' ? (a / div >= 10 ? 0 : 1) : d), s];
+  }
+  return [num(v, d), u];
+}
+const fmtText = (v, sl) => { const [a, b] = fmt(v, sl); return b ? (/^[%°]/.test(b) ? a + b : a + ' ' + b) : a; };
+
+// ---------------------------------------------------------------- sparklines
+function drawSpark(svg, pts, base) {
+  const W = 200, H = svg.classList.contains('hl-spark--bg') ? 56 : 48;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  if (!pts || pts.length < 2) { svg.innerHTML = ''; return; }
+  const vals = base !== '' && base !== null && base !== undefined && Number.isFinite(+base) ? pts.concat([+base]) : pts;
+  const mx = Math.max(...vals), mn = Math.min(...vals), r = (mx - mn) || 1;
+  const y = v => (H - 4 - (v - mn) / r * (H - 8)).toFixed(1);
+  const line = pts.map((v, i) => (i * W / (pts.length - 1)).toFixed(1) + ',' + y(v)).join(' ');
+  let h = '';
+  if (vals.length > pts.length) h += `<line class="hl-spark__base" x1="0" x2="${W}" y1="${y(+base)}" y2="${y(+base)}"/>`;
+  if (svg.classList.contains('hl-spark--bg')) h += `<polygon points="0,${H} ${line} ${W},${H}"/>`;
+  svg.innerHTML = h + `<polyline points="${line}"/>`;
+}
+
+// ---------------------------------------------------------------- panels
+const tilesEl = $('#tiles');
+const runtime = new Map();   // panel id -> { timers, abort }
+
+// Grid spans as CSS variables: --w (columns) / --h (rows) on the desktop grid, --w2 on the
+// 2-column tablet layout (panels over half the row take both). Phones stack everything (portal.css).
+const sizeStyle = (w, h, cols = gridCols()) => `--w:${spanOf(w, cols)};--h:${h};--w2:${w > 0.5 ? 2 : 1}`;
+
+// Re-derive column count and spans, e.g. after the window or the grid step changed.
+function layoutTiles() {
+  if (!state) return;
+  const cols = gridCols();
+  tilesEl.style.setProperty('--cols', cols);
+  $$('.hl-tile[data-pid]', tilesEl).forEach(t => {
+    const p = state.panels.find(x => x.id === t.dataset.pid);
+    if (p && !t.classList.contains('is-resizing')) t.setAttribute('style', sizeStyle(p.w, p.h, cols));
+  });
+}
+
+function tileClass(p) {
+  return 'hl-tile' + (p.tone === 'purple' ? ' hl-tile--pop' : '') + (p.kind === 'metric' && p.xl ? ' hl-metric--xl' : '');
+}
+
+function slideBody(sl) {
+  const bg = sl.chart === 'bg', line = sl.chart === 'line';
+  return `<span class="hl-metric__value"><span data-v>—</span><span class="hl-metric__unit" data-u></span></span>` +
+    `<span class="hl-metric__delta" data-d hidden></span>` +
+    `<span class="hl-tile__err" data-e hidden></span>` +
+    (bg || line ? `<svg class="hl-spark${bg ? ' hl-spark--bg' : ''}" data-series="${sl.color == 2 ? 2 : 1}" data-sp role="img" aria-label="${esc(sl.label)}, last ${esc(sl.range)}"></svg>` : '');
+}
+
+function tileHTML(p, preview) {
+  const tone = p.tone === 'purple' || p.tone === 'surface' ? '' : ` data-tone="${esc(p.tone)}"`;
+  const name = esc(p.title || (p.slides[0] || {}).label || 'panel');
+  const more = preview ? '' : `<span class="tile-acts"><button class="act" type="button" data-act="add-panel" aria-label="Add a panel after ${name}" title="add a panel after this one">+</button>` +
+    `<button class="act" type="button" data-act="edit-panel" aria-label="Edit panel ${name}" title="edit">…</button></span>` +
+    `<span class="tile-resize" data-act="resize" aria-hidden="true" title="drag to resize"></span>`;
+  const attrs = `class="${tileClass(p)}"${tone} data-pid="${esc(p.id)}" style="${sizeStyle(p.w, p.h)}"${preview ? '' : ' draggable="true"'}`;
+  if (p.kind === 'checks') {
+    return `<section ${attrs}>${more}<div class="hl-tile__head"><span class="hl-label">${esc(p.title || 'checks')}</span><span data-sum></span></div>` +
+      `<span class="hl-metric__value"><span data-v>—</span><span class="hl-metric__unit" data-u></span></span>` +
+      `<span class="hl-tile__err" data-e hidden></span><ul class="hl-checks" data-list></ul></section>`;
+  }
+  if (p.slides.length > 1) {
+    return `<section ${attrs}>${more}<div class="hl-tile__head"><span class="hl-label">${esc(p.title)}</span><span class="hl-rotator__dots"></span></div>` +
+      `<div class="hl-rotator" data-interval="${Math.max(3, +p.rotate || 6) * 1000}">` +
+      p.slides.map((sl, i) => `<div class="hl-rotator__slide" data-name="${esc(sl.label)}" data-si="${i}"><span class="hl-label">${esc(sl.label)}</span>${slideBody(sl)}</div>`).join('') +
+      `</div></section>`;
+  }
+  const sl = p.slides[0];
+  return `<section ${attrs}>${more}<div class="hl-tile__head"><span class="hl-label">${esc(sl.label)}</span><span class="hl-label">${esc(p.title)}</span></div>` +
+    `<div data-si="0" style="display:contents">${slideBody(sl)}</div></section>`;
+}
+
+function paintSlide(el, sl, res, err) {
+  const v = $('[data-v]', el), u = $('[data-u]', el), d = $('[data-d]', el), e = $('[data-e]', el), sp = $('[data-sp]', el);
+  if (err) {
+    e.hidden = false; e.textContent = String(err.message || err).slice(0, 160);
+    v.textContent = '—'; u.textContent = '';
+    if (d) d.hidden = true;
+    return;
+  }
+  e.hidden = true;
+  const [a, b] = fmt(res.value, sl);
+  v.textContent = res.n === 0 ? '—' : a;
+  u.textContent = res.n === 0 ? '' : b;
+  if (res.n === 0) { e.hidden = false; e.textContent = 'no data'; }
+  if (d) {
+    if (res.delta === null || res.delta === undefined) d.hidden = true;
+    else {
+      d.hidden = false;
+      d.dataset.trend = res.delta > 0 ? 'up' : res.delta < 0 ? 'down' : '';
+      d.textContent = (res.delta === 0 ? 'no change' : fmtText(Math.abs(res.delta), sl)) + ' vs ' + sl.range + ' ago';
+    }
+  }
+  if (sp) drawSpark(sp, res.series, sl.chart === 'line' ? sl.baseline : '');
+}
+
+// Starts (or restarts) the refresh loop and rotator for one rendered tile.
+function runTile(p, tile) {
+  stopTile(p.id, tile);
+  const rt = { timers: [], abort: new AbortController(), tile };
+  runtime.set(p.id + (tile.dataset.preview ? ':preview' : ''), rt);
+  const tick = async () => {
+    if (document.hidden && !tile.dataset.preview) return;
+    if (p.kind === 'checks') { paintChecks(p, tile); return; }
+    await Promise.all(p.slides.map(async (sl, i) => {
+      const el = $(`[data-si="${i}"]`, tile);
+      try { paintSlide(el, sl, await evalSlide(sl, rt.abort.signal)); } catch (e) { if (e.name !== 'AbortError') paintSlide(el, sl, null, e); }
+    }));
+  };
+  tick();
+  rt.timers.push(setInterval(tick, Math.max(5, +p.refresh || 30) * 1000));
+  rt.tick = tick;
+  const rot = $('.hl-rotator', tile);
+  if (rot) startRotator(tile, rot, rt);
+}
+
+function stopTile(id, tile) {
+  const key = id + (tile && tile.dataset.preview ? ':preview' : '');
+  const rt = runtime.get(key);
+  if (!rt) return;
+  rt.timers.forEach(clearInterval);
+  rt.abort.abort();
+  runtime.delete(key);
+}
+
+function startRotator(tile, rot, rt) {
+  const slides = $$('.hl-rotator__slide', rot), dots = $('.hl-rotator__dots', tile);
+  let i = 0, paused = false;
+  const show = k => {
+    i = k;
+    slides.forEach((s, j) => s.toggleAttribute('data-active', j === k));
+    $$('button', dots).forEach((b, j) => b.setAttribute('aria-current', j === k ? 'true' : 'false'));
+  };
+  dots.innerHTML = '';
+  slides.forEach((s, k) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('aria-label', 'Show ' + s.dataset.name);
+    b.addEventListener('click', () => show(k));
+    dots.appendChild(b);
+  });
+  tile.addEventListener('mouseenter', () => { paused = true; });
+  tile.addEventListener('mouseleave', () => { paused = false; });
+  tile.addEventListener('focusin', () => { paused = true; });
+  tile.addEventListener('focusout', () => { paused = false; });
+  show(0);
+  rt.show = show;
+  rt.timers.push(setInterval(() => { if (!paused) show((i + 1) % slides.length); }, +rot.dataset.interval));
+}
+
+function renderPanels() {
+  [...runtime.keys()].filter(k => !k.endsWith(':preview')).forEach(k => stopTile(k));
+  tilesEl.style.setProperty('--cols', gridCols());
+  tilesEl.innerHTML = state.panels.map(p => tileHTML(p)).join('');
+  state.panels.forEach(p => runTile(p, $(`.hl-tile[data-pid="${CSS.escape(p.id)}"]`, tilesEl)));
+  // New panels are added from an existing panel's "+"; this footer link only shows when there are none.
+  $('#addpanel').hidden = state.panels.length > 0;
+  $('#addpanel-sep').hidden = state.panels.length > 0;
+}
+
+// The column count follows the page width, so spans are recomputed whenever it changes.
+let lastWidth = 0;
+new ResizeObserver(() => {
+  if (tilesEl.clientWidth !== lastWidth) { lastWidth = tilesEl.clientWidth; layoutTiles(); }
+}).observe(tilesEl);
+
+tilesEl.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b || locked()) return;
+  const pid = b.closest('.hl-tile').dataset.pid;
+  if (b.dataset.act === 'add-panel') openPanelModal(null, pid);
+  if (b.dataset.act === 'edit-panel') openPanelModal(pid);
+});
+
+// drag tiles to reorder
+let dragTile = null;
+tilesEl.addEventListener('dragstart', e => {
+  const t = e.target.closest('.hl-tile[data-pid]');
+  if (!t) return;
+  if (locked()) { e.preventDefault(); return; }
+  dragTile = t;
+  t.classList.add('is-dragging');
+  e.dataTransfer.effectAllowed = 'move';
+  try { e.dataTransfer.setData('text/plain', t.dataset.pid); } catch (err) { /* old browsers */ }
+});
+tilesEl.addEventListener('dragover', e => {
+  if (!dragTile) return;
+  e.preventDefault();
+  const over = e.target.closest('.hl-tile[data-pid]');
+  if (!over || over === dragTile) return;
+  const r = over.getBoundingClientRect();
+  const before = e.clientY < r.top + r.height / 2 && e.clientX < r.left + r.width / 2 || e.clientY < r.top;
+  tilesEl.insertBefore(dragTile, before ? over : over.nextSibling);
+});
+tilesEl.addEventListener('drop', e => e.preventDefault());
+tilesEl.addEventListener('dragend', () => {
+  if (!dragTile) return;
+  dragTile.classList.remove('is-dragging');
+  dragTile = null;
+  const order = $$('.hl-tile[data-pid]', tilesEl).map(t => t.dataset.pid);
+  state.panels.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  save();
+});
+
+// Resize from the bottom-right corner, snapping to the layout's grid step (columns / snapH).
+// Only on the full 12-column layout (the grip is hidden on narrower screens).
+tilesEl.addEventListener('pointerdown', e => {
+  const grip = e.target.closest('.tile-resize');
+  if (!grip || e.button !== 0 || locked()) return;
+  e.preventDefault();
+  const tile = grip.closest('.hl-tile'), p = state.panels.find(x => x.id === tile.dataset.pid);
+  if (!p) return;
+  if (!isDesktop()) return;
+  const cols = gridCols(), cw = colPx(cols);
+  const r = tile.getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY;
+  const start = { w: p.w, h: p.h };
+  let w = p.w, h = p.h;
+  tile.draggable = false;
+  tile.classList.add('is-resizing');
+  grip.setPointerCapture(e.pointerId);
+  const move = ev => {
+    // whole columns (≈ one grid step each) and whole steps of height
+    const span = spanOf(Math.round((r.width + ev.clientX - x0 + GAP_PX) / cw) / cols, cols);
+    w = shareOf(span, cols);
+    h = snapH((r.height + ev.clientY - y0 + GAP_PX) / ROW_PX);
+    tile.setAttribute('style', sizeStyle(w, h, cols));
+    tile.dataset.size = `${Math.round(span * cw - GAP_PX)} × ${tilePx(h)}px`;
+  };
+  const up = () => {
+    grip.removeEventListener('pointermove', move);
+    grip.removeEventListener('pointerup', up);
+    grip.removeEventListener('pointercancel', up);
+    tile.classList.remove('is-resizing');
+    delete tile.dataset.size;
+    tile.draggable = true;
+    if (w !== start.w || h !== start.h) {
+      p.w = w; p.h = h;
+      save();
+      const rt = runtime.get(p.id);
+      if (rt && rt.tick) rt.tick();   // redraw sparklines at the new size
+    }
+  };
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('pointerup', up);
+  grip.addEventListener('pointercancel', up);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) runtime.forEach(rt => rt.tick && rt.tick());
+});
+
+// ---------------------------------------------------------------- probes (link status + checks)
+let probes = { at: 0, byUrl: new Map(), lastIncident: undefined, error: null };
+
+async function refreshProbes() {
+  try {
+    const [ok, dur] = await Promise.all([prom('query', { query: PROBE_QUERY() }), prom('query', { query: PROBE_DURATION() })]);
+    const d = new Map(dur.result.map(r => [r.metric.instance, +r.value[1]]));
+    const byUrl = new Map();
+    ok.result.forEach(r => {
+      const url = r.metric.instance, up = +r.value[1] === 1, s = d.get(url);
+      byUrl.set(url, { url, host: hostOf(url), state: !up ? 'down' : s > SLOW_PROBE_S ? 'degraded' : 'up', secs: s });
+    });
+    probes = Object.assign({}, probes, { at: Date.now(), byUrl, error: null });
+    // last time any probe failed, within a week (refreshed every 10 minutes)
+    if (!probes.incidentAt || Date.now() - probes.incidentAt > 600000) {
+      const now = Date.now() / 1000;
+      const rng = await prom('query_range', { query: `min(${PROBE_QUERY()})`, start: now - 7 * 86400, end: now, step: 600 });
+      const vals = rng.result.length ? rng.result[0].values : [];
+      const last = [...vals].reverse().find(v => +v[1] < 1);
+      probes.lastIncident = last ? now - last[0] : null;
+      probes.incidentAt = Date.now();
+    }
+  } catch (e) {
+    probes = Object.assign({}, probes, { error: e });
+  }
+  // link glyphs
+  $$('.hl-links > li', colsEl).forEach(li => {
+    const l = linkOf(li.dataset.id), g = $('.hl-status', li);
+    if (!l || !g) return;
+    const st = linkStatus(l);
+    g.dataset.state = st.state; g.title = st.title; g.textContent = st.title;
+  });
+  $$('.hl-tile[data-pid]', tilesEl).forEach(t => {
+    const p = (state.panels.find(x => x.id === t.dataset.pid));
+    if (p && p.kind === 'checks') paintChecks(p, t);
+  });
+  if (currentEditor && currentEditor.draft.kind === 'checks') currentEditor.refresh();
+}
+
+function linkStatus(l) {
+  if (!l.probed) return { state: 'unknown', title: 'not monitored' };
+  const pr = probes.byUrl.get(l.url) || [...probes.byUrl.values()].find(p => p.host === hostOf(l.url));
+  if (!pr) return { state: 'unknown', title: probes.at ? 'no probe' : 'checking' };
+  return { state: pr.state, title: pr.state === 'degraded' ? `slow (${pr.secs.toFixed(1)}s)` : pr.state };
+}
+
+function probeName(pr) {
+  for (const c of state.columns) for (const id of c.items) { const l = linkOf(id); if (l && l.url === pr.url) return l.name.toLowerCase(); }
+  return pr.host;
+}
+
+function paintChecks(p, tile) {
+  const v = $('[data-v]', tile), u = $('[data-u]', tile), sum = $('[data-sum]', tile), list = $('[data-list]', tile), e = $('[data-e]', tile);
+  if (!PROBE_JOB) { e.hidden = false; e.textContent = 'probes are off (settings.probe_job in seed.json)'; return; }
+  if (probes.error && !probes.at) { e.hidden = false; e.textContent = String(probes.error.message || probes.error); return; }
+  if (!probes.at) return;
+  let re = null;
+  try { re = p.filter ? new RegExp(p.filter) : null; e.hidden = true; } catch (err) { e.hidden = false; e.textContent = 'filter: ' + err.message; return; }
+  const all = [...probes.byUrl.values()].filter(pr => !re || re.test(pr.url));
+  const order = { down: 0, degraded: 1, unknown: 2, up: 3 };
+  const bad = all.filter(pr => pr.state !== 'up').sort((a, b) => order[a.state] - order[b.state]);
+  const down = bad.filter(pr => pr.state === 'down').length;
+  v.textContent = all.length - bad.length;
+  u.textContent = '/' + all.length + ' up';
+  sum.innerHTML = down ? `<span class="hl-status" data-state="down">${down} down</span>`
+    : bad.length ? `<span class="hl-status" data-state="degraded">${bad.length} slow</span>`
+    : '<span class="hl-status" data-state="up">all up</span>';
+  const ago = probes.lastIncident;
+  list.innerHTML = bad.length
+    ? bad.slice(0, 3).map(pr => `<li><span class="hl-status" data-state="${pr.state}">${esc(probeName(pr))}</span><span>${pr.state === 'down' ? 'failing' : esc(pr.secs.toFixed(1) + 's')}</span></li>`).join('')
+    : `<li><span class="hl-label">last incident</span><span>${ago === undefined ? '—' : ago === null ? 'none in 7d' : esc(fmtText(ago, { unit: 'duration', decimals: 0 })) + ' ago'}</span></li>`;
+}
+
+// ---------------------------------------------------------------- modal plumbing
+const modal = $('#modal');
+let currentEditor = null;
+let modalClose = null;
+
+// One <dialog> for every modal. Each open replaces its inner element (and with it every
+// listener the previous modal attached); the returned element is that inner one.
+function openModal({ title, body, foot, wide, onClose }) {
+  if (modal.open && modalClose) { const f = modalClose; modalClose = null; f(); }
+  modal.classList.toggle('hl-modal--wide', !!wide);
+  const inner = document.createElement('div');
+  inner.className = 'hl-modal__inner';
+  inner.innerHTML = `<header class="hl-modal__head"><h2 class="hl-modal__title" id="modal-title">${esc(title)}</h2>` +
+    `<button class="act" type="button" data-close aria-label="Close">×</button></header>` +
+    `<div class="hl-modal__body">${body}</div>` + (foot ? `<footer class="hl-modal__foot">${foot}</footer>` : '');
+  modal.replaceChildren(inner);
+  modalClose = onClose || null;
+  if (!modal.open) modal.showModal();
+  return inner;
+}
+function closeModal() {
+  const f = modalClose; modalClose = null;
+  if (f) f();
+  if (modal.open) modal.close();
+}
+modal.addEventListener('close', () => {   // also fires on Esc
+  const f = modalClose; modalClose = null;
+  if (f) f();
+  if (!modal.open) modal.replaceChildren();
+});
+// Close on a click that started and ended on the backdrop (not a text selection dragged out).
+let downOnBackdrop = false;
+modal.addEventListener('mousedown', e => { downOnBackdrop = e.target === modal; });
+modal.addEventListener('click', e => {
+  if (e.target === modal && downOnBackdrop) closeModal();
+  else if (e.target.closest('[data-close]')) closeModal();
+});
+// Pressing a "danger" button once arms it; the second press does it.
+function armed(btn) {
+  if (btn.dataset.armed) return true;
+  btn.dataset.armed = '1';
+  btn.dataset.label = btn.textContent;
+  btn.textContent = 'confirm ' + btn.textContent;
+  setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = btn.dataset.label; } }, 4000);
+  return false;
+}
+function seg(name, options, value) {
+  return `<div class="seg" role="group" data-seg="${name}">` +
+    options.map(([v, l]) => `<button type="button" data-v="${esc(v)}" aria-pressed="${String(v) === String(value)}">${esc(l)}</button>`).join('') + '</div>';
+}
+function bindSeg(root, name, fn) {
+  const g = $(`[data-seg="${name}"]`, root);
+  if (!g) return;
+  g.addEventListener('click', e => {
+    const b = e.target.closest('button[data-v]');
+    if (!b) return;
+    $$('button', g).forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+    fn(b.dataset.v);
+  });
+}
+function swatches(name, tones, value) {
+  return `<div class="swatches" role="group" data-seg="${name}">` +
+    tones.map(t => `<button type="button" class="swatch" data-v="${t}" data-tone="${t}" aria-pressed="${t === value}" aria-label="${t}" title="${t}"></button>`).join('') + '</div>';
+}
+const field = (label, inner, hint) => `<label class="field"><span class="hl-label">${esc(label)}</span>${inner}${hint ? `<span class="field__hint">${hint}</span>` : ''}</label>`;
+const opt = (v, l, cur) => `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(l)}</option>`;
+
+// ---------------------------------------------------------------- link modal
+function openLinkModal(id) {
+  const l = linkOf(id);
+  if (!l) return;
+  const ci = state.columns.findIndex(c => c.items.includes(id));
+  const m = openModal({
+    title: l.custom ? 'edit link' : 'edit service',
+    body: field('name', `<input class="input" name="name" value="${esc(l.name)}" required>`) +
+      (l.custom ? field('address', `<input class="input" name="url" value="${esc(l.url)}" required>`, 'http(s) only; https:// is added if you leave it out')
+        : field('address', `<input class="input" value="${esc(l.url)}" readonly>`, `from <b>${esc(l.source)}</b>` + (l.probed ? ' · health from its blackbox probe' : ''))) +
+      `<div class="row">` + field('monogram', `<input class="input" name="mono" maxlength="2" value="${esc(l.mono)}">`) +
+      field('column', `<select class="select" name="col">${state.columns.map((c, i) => opt(i, c.title, ci)).join('')}</select>`) + `</div>`,
+    foot: (l.custom ? '<button class="btn btn--danger" type="button" data-do="delete">delete</button>' : '') +
+      '<button class="btn" type="button" data-do="hide">hide</button><span class="grow"></span>' +
+      '<button class="btn" type="button" data-close>cancel</button><button class="btn btn--primary" type="button" data-do="save">save</button>',
+  });
+  const val = n => $(`[name="${n}"]`, m).value.trim();
+  m.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input')) { e.preventDefault(); $('[data-do="save"]', m).click(); } });
+  $$('[data-do]', m).forEach(b => b.addEventListener('click', () => {
+    const act = b.dataset.do;
+    if (act === 'hide') { state.hidden.push(id); }
+    if (act === 'delete') { if (!armed(b)) return; deleteLink(id); }
+    if (act === 'save') {
+      const name = val('name'), mono = val('mono').toLowerCase();
+      if (!name) return $('[name="name"]', m).focus();
+      if (l.custom) {
+        const url = safeUrl(val('url'));
+        if (!url) { const u = $('[name="url"]', m); u.setCustomValidity('an http(s) address'); u.reportValidity(); u.oninput = () => u.setCustomValidity(''); return; }
+        state.custom[id] = { name, url, mono: mono || undefined };
+      } else {
+        const s = seedById.get(id), o = {};
+        if (name !== s.name) o.name = name;
+        if (mono && mono !== (s.mono || monoOf(s.name))) o.mono = mono;
+        if (Object.keys(o).length) state.overrides[id] = o; else delete state.overrides[id];
+      }
+      const to = +val('col');
+      if (to !== ci) { state.columns[ci].items = state.columns[ci].items.filter(x => x !== id); state.columns[to].items.push(id); }
+    }
+    save();
+    renderCols();
+    closeModal();
+  }));
+}
+
+function deleteLink(id) {
+  delete state.custom[id];
+  state.columns.forEach(c => { c.items = c.items.filter(x => x !== id); });
+  state.hidden = state.hidden.filter(x => x !== id);
+}
+
+// ---------------------------------------------------------------- hidden links modal
+function openHiddenModal() {
+  const draw = () => {
+    const items = state.hidden.map(linkOf).filter(Boolean);
+    return items.length
+      ? `<ul class="list">${items.map(l => `<li data-id="${esc(l.id)}"><span class="hl-link__mono">${esc(l.mono)}</span>` +
+        `<span><span class="hl-link__name">${esc(l.name)}</span><span class="hl-link__host">${esc(shownUrl(l.url))}</span></span>` +
+        (locked() ? '<span></span>' : `<span class="actions">${l.custom ? '<button class="btn btn--sm btn--danger" type="button" data-do="delete">delete</button>' : ''}<button class="btn btn--sm" type="button" data-do="show">show</button></span>`) +
+        `</li>`).join('')}</ul>` + (locked() ? '<p class="note">the layout is locked; switch to edit to restore these.</p>' : '')
+      : '<p class="note">nothing hidden. hide a link with its … button.</p>';
+  };
+  const m = openModal({ title: 'hidden links', body: `<div data-list>${draw()}</div>`, foot: '<span class="grow"></span><button class="btn" type="button" data-close>done</button>' });
+  m.addEventListener('click', e => {
+    const b = e.target.closest('[data-do]');
+    if (!b || locked()) return;
+    const id = b.closest('li').dataset.id;
+    if (b.dataset.do === 'show') state.hidden = state.hidden.filter(x => x !== id);
+    if (b.dataset.do === 'delete') { if (!armed(b)) return; deleteLink(id); }
+    save();
+    renderCols();
+    $('[data-list]', m).innerHTML = draw();
+  });
+}
+
+// ---------------------------------------------------------------- column modal
+function openColumnModal(ci) {
+  const c = state.columns[ci];
+  let tone = c.tone;
+  const n = state.columns.length;
+  const m = openModal({
+    title: 'edit column',
+    body: field('title', `<input class="input" name="title" value="${esc(c.title)}" maxlength="40">`) +
+      `<div class="field"><span class="hl-label">header color</span>${swatches('tone', COL_TONES, tone)}</div>` +
+      `<div class="field"><span class="hl-label">position</span><div class="tabs"><button type="button" data-move="-1"${ci === 0 ? ' disabled' : ''}>←</button><span class="note">${ci + 1} of ${n}</span><button type="button" data-move="1"${ci === n - 1 ? ' disabled' : ''}>→</button></div></div>`,
+    foot: (n > 1 ? '<button class="btn btn--danger" type="button" data-do="delete">delete</button>' : '') +
+      '<span class="grow"></span><button class="btn" type="button" data-close>cancel</button><button class="btn btn--primary" type="button" data-do="save">save</button>',
+  });
+  bindSeg(m, 'tone', v => { tone = v; });
+  const commit = () => { c.title = $('[name="title"]', m).value.trim() || c.title; c.tone = tone; };
+  $$('[data-move]', m).forEach(b => b.addEventListener('click', () => {
+    commit();
+    const to = ci + +b.dataset.move;
+    state.columns.splice(to, 0, state.columns.splice(ci, 1)[0]);
+    save(); renderCols(); openColumnModal(to);
+  }));
+  m.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input')) { e.preventDefault(); $('[data-do="save"]', m).click(); } });
+  $$('[data-do]', m).forEach(b => b.addEventListener('click', () => {
+    if (b.dataset.do === 'delete') {
+      if (!armed(b)) return;
+      const [gone] = state.columns.splice(ci, 1);
+      state.columns[Math.max(0, ci - 1)].items.push(...gone.items);   // its links move next door
+    } else commit();
+    save(); renderCols(); closeModal();
+  }));
+}
+
+function addColumn() {
+  const used = state.columns.map(c => c.tone);
+  const tone = COL_TONES.find(t => !used.includes(t)) || COL_TONES[state.columns.length % COL_TONES.length];
+  state.columns.push({ id: uid('c'), title: 'new column', tone, items: [] });
+  save();
+  renderCols();
+  openColumnModal(state.columns.length - 1);
+}
+
+// ---------------------------------------------------------------- panel editor
+// pid: edit that panel. Otherwise a new one, inserted after panel `afterId` (or at the end).
+function openPanelModal(pid, afterId) {
+  const existing = pid ? state.panels.find(p => p.id === pid) : null;
+  let pvTimer = null;
+  const draft = normPanel(existing ? clone(existing) : { id: uid('p'), slides: [Object.assign({}, SLIDE_DEFAULTS, (seed.presets || [])[0] || {})] });
+  let si = 0;
+  const presets = seed.presets || [];
+
+  const m = openModal({
+    title: existing ? 'edit panel' : 'new panel',
+    wide: true,
+    body: `<div class="editor"><div class="editor__form" data-form></div>` +
+      `<aside class="editor__preview"><span class="hl-label">preview · live</span><div data-preview></div><span class="field__hint">updates as you type. queries run against prometheus through /prom.</span></aside></div>`,
+    foot: (existing ? '<button class="btn btn--danger" type="button" data-do="delete">delete</button><button class="btn" type="button" data-do="dup">duplicate</button>' : '') +
+      '<span class="grow"></span><button class="btn" type="button" data-close>cancel</button><button class="btn btn--primary" type="button" data-do="save">save</button>',
+    onClose: () => { clearTimeout(pvTimer); stopTile(draft.id, { dataset: { preview: '1' } }); currentEditor = null; },
+  });
+  const form = $('[data-form]', m), pv = $('[data-preview]', m);
+
+  const preview = (now) => {
+    clearTimeout(pvTimer);
+    pvTimer = setTimeout(() => {
+      stopTile(draft.id, { dataset: { preview: '1' } });
+      pv.innerHTML = tileHTML(draft, true);
+      const t = $('.hl-tile', pv);
+      t.dataset.preview = '1';
+      t.style.height = tilePx(draft.h) + 'px';   // true height; width is the preview column
+      runTile(draft, t);
+      if (draft.slides.length > 1) { const rt = runtime.get(draft.id + ':preview'); if (rt && rt.show) rt.show(Math.min(si, draft.slides.length - 1)); }
+    }, now ? 0 : 450);
+  };
+  currentEditor = { draft, refresh: () => preview(true) };
+
+  const panelFields = () =>
+    `<fieldset class="fieldset"><legend class="hl-label">panel</legend>` +
+    `<div class="row"><div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['checks', 'health checks']], draft.kind)}</div>` +
+    field('width', `<input class="input" name="wpx" type="number" min="${MIN_WPX}" step="${snapPx()}" value="${widthPx(draft.w)}">`, 'px at this window width (kept as a share of the row)') +
+    field('height', `<select class="select" name="h">${heightSteps(draft.h).map(n => opt(n, tilePx(n) + 'px', draft.h)).join('')}</select>`,
+      `grid step ${snapPx()}px (layout → grid); or drag a panel's corner`) + `</div>` +
+    `<div class="field"><span class="hl-label">color</span>${swatches('tone', TILE_TONES, draft.tone)}<span class="field__hint">purple is the hero tile; the design system keeps one per page, first in the row</span></div>` +
+    `<div class="row">` + field('title', `<input class="input" name="title" value="${esc(draft.title)}" placeholder="${draft.kind === 'checks' ? 'checks' : 'shown when rotating'}">`) +
+    field('refresh', `<select class="select" name="refresh">${REFRESHES.map(r => opt(r, r < 60 ? r + 's' : r / 60 + 'm', draft.refresh)).join('')}</select>`) + `</div>` +
+    (draft.kind === 'metric'
+      ? `<div class="row"><div class="field"><span class="hl-label">number size</span>${seg('xl', [['0', 'regular'], ['1', 'big']], draft.xl ? '1' : '0')}</div>` +
+        (draft.slides.length > 1 ? field('rotate every', `<select class="select" name="rotate">${[5, 6, 7, 8, 10, 15].map(r => opt(r, r + 's', draft.rotate)).join('')}</select>`) : '') + `</div>`
+      : field('only probes matching', `<input class="input" name="filter" value="${esc(draft.filter)}" placeholder="regex on the url, e.g. lan|git">`, 'blackbox https probes; empty = all of them')) +
+    `</fieldset>`;
+
+  const slideFields = () => {
+    if (draft.kind !== 'metric') return '';
+    const sl = draft.slides[si];
+    const unitSel = UNITS.some(([v]) => v === sl.unit) ? sl.unit : 'custom';
+    return `<fieldset class="fieldset"><legend class="hl-label">${draft.slides.length > 1 ? 'slides · rotate in one tile' : 'metric'}</legend>` +
+      `<div class="tabs" role="tablist">${draft.slides.map((s, i) => `<button type="button" role="tab" data-tab="${i}" aria-selected="${i === si}" title="${esc(s.label)}">${i + 1}</button>`).join('')}` +
+      `<button type="button" data-tab="add" title="add a slide (the tile rotates through them)">+</button>` +
+      (draft.slides.length > 1 ? `<span class="grow"></span><button class="btn btn--sm btn--danger" type="button" data-do="rmslide">remove slide ${si + 1}</button>` : '') + `</div>` +
+      field('start from a preset', `<select class="select" name="preset"><option value="">—</option>${presets.map((p, i) => opt(i, p.label, '')).join('')}</select>`) +
+      field('label', `<input class="input" name="label" value="${esc(sl.label)}" placeholder="cpu · live">`, 'lowercase; metric · window') +
+      field('promql', `<textarea class="textarea" name="query" spellcheck="false" placeholder="sum(rate(node_network_receive_bytes_total[2m]))">${esc(sl.query)}</textarea>`, '<span data-qhint>the first series is shown; wrap in sum()/max() to combine</span>') +
+      `<div class="row">` +
+      field('unit', `<select class="select" name="unit">${UNITS.map(([v, l]) => opt(v, l, unitSel)).join('')}</select>`) +
+      (unitSel === 'custom' ? field('custom unit', `<input class="input" name="customUnit" value="${esc(sl.unit === 'custom' ? sl.customUnit || '' : sl.unit)}" placeholder="/min">`) : '') +
+      field('decimals', `<select class="select" name="decimals">${[['', 'auto'], [0, '0'], [1, '1'], [2, '2'], [3, '3']].map(([v, l]) => opt(v, l, sl.decimals)).join('')}</select>`) +
+      field('multiply by', `<input class="input" name="scale" inputmode="decimal" value="${esc(sl.scale)}">`) +
+      `</div>` +
+      `<div class="row"><div class="field"><span class="hl-label">history</span>${seg('chart', [['none', 'none'], ['line', 'line'], ['bg', 'background']], sl.chart)}</div>` +
+      field('window', `<select class="select" name="range">${RANGES.map(r => opt(r, r, sl.range)).join('')}</select>`) + `</div>` +
+      `<div class="row">` +
+      (sl.chart === 'line' ? `<div class="field"><span class="hl-label">line color</span>${seg('color', [['1', 'accent'], ['2', 'pink']], String(sl.color))}</div>` +
+        field('baseline', `<input class="input" name="baseline" inputmode="decimal" value="${esc(sl.baseline)}" placeholder="none">`, 'dashed reference line') : '') +
+      `<label class="check"><input type="checkbox" name="delta"${sl.delta ? ' checked' : ''}> show change over the window</label>` +
+      `</div></fieldset>`;
+  };
+
+  const draw = () => {
+    form.innerHTML = panelFields() + slideFields();
+    bindSeg(form, 'kind', v => {
+      draft.kind = v;
+      if (v === 'metric' && !draft.slides.length) draft.slides = [Object.assign({}, SLIDE_DEFAULTS)];
+      draw(); preview(true);
+    });
+    bindSeg(form, 'xl', v => { draft.xl = v === '1'; preview(true); });
+    bindSeg(form, 'tone', v => { draft.tone = v; preview(true); });
+    bindSeg(form, 'chart', v => { draft.slides[si].chart = v; draw(); preview(true); });
+    bindSeg(form, 'color', v => { draft.slides[si].color = +v; preview(true); });
+    $$('[data-tab]', form).forEach(b => b.addEventListener('click', () => {
+      if (b.dataset.tab === 'add') { draft.slides.push(Object.assign({}, SLIDE_DEFAULTS)); si = draft.slides.length - 1; }
+      else si = +b.dataset.tab;
+      draw(); preview(true);
+    }));
+    const rm = $('[data-do="rmslide"]', form);
+    if (rm) rm.addEventListener('click', () => { draft.slides.splice(si, 1); si = Math.max(0, si - 1); draw(); preview(true); });
+    testQuery();
+  };
+
+  form.addEventListener('input', e => {
+    const t = e.target, n = t.name, sl = draft.slides[si];
+    if (!n) return;
+    if (n === 'title') draft.title = t.value;
+    else if (n === 'refresh') draft.refresh = +t.value;
+    else if (n === 'h') draft.h = +t.value;
+    else if (n === 'wpx') { const cols = gridCols(); draft.w = shareOf(spanOf(Math.round((+t.value + GAP_PX) / colPx(cols)) / cols, cols), cols); }
+    else if (n === 'rotate') draft.rotate = +t.value;
+    else if (n === 'filter') draft.filter = t.value;
+    else if (n === 'preset') {
+      const p = presets[+t.value];
+      if (!p) return;
+      Object.assign(draft.slides[si], SLIDE_DEFAULTS, clone(p));
+      draw(); preview(true);
+      return;
+    } else if (n === 'unit') {
+      if (t.value === 'custom') { sl.customUnit = sl.unit && !UNITS.some(([v]) => v === sl.unit) ? sl.unit : ''; sl.unit = 'custom'; }
+      else { sl.unit = t.value; delete sl.customUnit; }
+      draw(); preview(true);
+      return;
+    } else if (n === 'customUnit') sl.customUnit = t.value;
+    else if (n === 'decimals') sl.decimals = t.value === '' ? '' : +t.value;
+    else if (n === 'scale') sl.scale = t.value;
+    else if (n === 'range') sl.range = t.value;
+    else if (n === 'baseline') sl.baseline = t.value;
+    else if (n === 'delta') sl.delta = t.checked;
+    else if (n === 'label' || n === 'query') sl[n] = t.value;
+    if (n === 'query') testQuery();
+    if (n === 'label') { const tab = $(`[data-tab="${si}"]`, form); if (tab) tab.title = t.value; }
+    preview(n === 'label' || n === 'title');
+  });
+
+  // Inline feedback on the query: series count or the Prometheus error.
+  let qTimer = null, qAbort = null;
+  function testQuery() {
+    const hint = $('[data-qhint]', form);
+    if (!hint) return;
+    clearTimeout(qTimer);
+    qTimer = setTimeout(async () => {
+      const sl = draft.slides[si];
+      if (qAbort) qAbort.abort();
+      qAbort = new AbortController();
+      if (!sl.query.trim()) { hint.parentElement.dataset.state = ''; hint.textContent = 'a promql expression returning a number'; return; }
+      try {
+        const d = await prom('query', { query: sl.query }, qAbort.signal);
+        const n = d.resultType === 'vector' ? d.result.length : 1;
+        hint.parentElement.dataset.state = n ? 'ok' : 'error';
+        hint.textContent = n === 0 ? 'no series match (yet)' : n === 1 ? '1 series · ' + fmtText((d.resultType === 'scalar' ? +d.result[1] : +d.result[0].value[1]) * (Number(sl.scale) || 1), sl)
+          : `${n} series · showing the first; wrap in sum() or max() to combine`;
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+        hint.parentElement.dataset.state = 'error';
+        hint.textContent = String(e.message || e);
+      }
+    }, 500);
+  }
+
+  $$('[data-do]', m.querySelector('.hl-modal__foot')).forEach(b => b.addEventListener('click', () => {
+    const i = existing ? state.panels.indexOf(existing) : -1;
+    if (b.dataset.do === 'delete') { if (!armed(b)) return; state.panels.splice(i, 1); }
+    if (b.dataset.do === 'dup') { const c = clone(draft); c.id = uid('p'); state.panels.splice(i + 1, 0, c); }
+    if (b.dataset.do === 'save') {
+      draft.slides.forEach(sl => { sl.scale = Number(sl.scale) || 1; sl.baseline = sl.baseline === '' || Number.isNaN(+sl.baseline) ? '' : +sl.baseline; });
+      if (draft.kind === 'checks') draft.slides = [];
+      const after = state.panels.findIndex(p => p.id === afterId);
+      if (i >= 0) state.panels[i] = draft;
+      else if (after >= 0) state.panels.splice(after + 1, 0, draft);
+      else state.panels.push(draft);
+    }
+    save();
+    closeModal();
+    renderPanels();
+  }));
+
+  draw();
+  preview(true);
+}
+
+// ---------------------------------------------------------------- layout modal (grid, export/import/reset)
+function snapHint() {
+  const cols = gridCols();
+  return `resizing moves in ${snapPx()}px steps: heights exactly, widths by one of ${cols} columns (≈${Math.round(colPx(cols))}px at this window width, so rows stay flush). existing panels keep their size until you resize them.`;
+}
+
+function openLayoutModal() {
+  const ro = locked();   // export only while locked
+  const m = openModal({
+    title: 'layout',
+    body: `<p class="note">the layout is saved on the server (<code>state.json</code> in the portal's state volume) and shared by every browser that opens this page. the theme is per browser.</p>` +
+      `<div class="field"><span class="hl-label">grid · resize step</span>` +
+      (ro ? `<span class="note">${snapPx()}px</span>` : seg('snap', SNAPS.map(s => [s, s + 'px']), snapPx())) +
+      `<span class="field__hint" data-snaphint>${snapHint()}</span></div>` +
+      `<div class="row"><button class="btn" type="button" data-do="export">export json</button>` +
+      (ro ? '' : `<label class="btn">import json<input type="file" accept="application/json,.json" hidden data-import></label>`) + `</div>` +
+      (ro ? '<p class="note">the layout is locked; switch to edit to import or reset.</p>' : '') +
+      `<span class="field__hint" data-msg></span>`,
+    foot: (ro ? '' : '<button class="btn btn--danger" type="button" data-do="reset">reset to defaults</button>') +
+      '<span class="grow"></span><button class="btn" type="button" data-close>done</button>',
+  });
+  const msg = $('[data-msg]', m);
+  $('[data-do="export"]', m).addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
+    a.download = 'portal-layout-' + new Date().toISOString().slice(0, 10) + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  if (ro) return;
+  bindSeg(m, 'snap', v => {
+    state.snap = +v;
+    save();
+    layoutTiles();   // new column count; each panel keeps its share of the row
+    $('[data-snaphint]', m).textContent = snapHint();
+  });
+  $('[data-import]', m).addEventListener('change', async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      const s = JSON.parse(await f.text());
+      if (!s || typeof s !== 'object' || !Array.isArray(s.columns)) throw new Error('not a portal layout');
+      state = s; reconcile(state); save(); renderAll();
+      msg.dataset.state = 'ok'; msg.textContent = 'imported ' + f.name;
+    } catch (err) { msg.dataset.state = 'error'; msg.textContent = 'import failed: ' + err.message; }
+  });
+  $('[data-do="reset"]', m).addEventListener('click', e => {
+    if (!armed(e.target)) return;
+    state = freshState(); reconcile(state); save(); renderAll(); closeModal();
+  });
+}
+
+// ---------------------------------------------------------------- theme, clock, keys
+const root = document.documentElement, themeBtns = $$('.hl-toggle [data-set]');
+const applyTheme = t => { root.setAttribute('data-theme', t); themeBtns.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.set === t))); };
+const setTheme = t => { applyTheme(t); store.set(THEME_KEY, t); };
+themeBtns.forEach(b => b.addEventListener('click', () => setTheme(b.dataset.set)));
+applyTheme(store.get(THEME_KEY) === 'dark' ? 'dark' : 'light');
+
+const clock = $('#clock');
+const tickClock = () => { const d = new Date(); clock.textContent = d.toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' }).toLowerCase() + '  ' + d.toTimeString().slice(0, 5); };
+tickClock();
+setInterval(tickClock, 10000);
+
+document.addEventListener('keydown', e => {
+  if (modal.open || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === '/') { e.preventDefault(); q.focus(); }
+  if (e.key === 't') setTheme(root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  if (e.key === 'h' && state) openHiddenModal();
+});
+$('#showhidden').addEventListener('click', () => state && openHiddenModal());
+$('#addcol').addEventListener('click', () => state && !locked() && addColumn());
+$('#addpanel').addEventListener('click', () => state && !locked() && openPanelModal(null));
+$('#layout').addEventListener('click', () => state && openLayoutModal());
+window.addEventListener('beforeunload', () => { if (dirty) flush(); });
+
+function renderAll() { renderCols(); renderPanels(); applyLock(); }
+$$('.lock [data-lock]').forEach(b => b.addEventListener('click', () => setLocked(b.dataset.lock === '1')));
+
+boot();

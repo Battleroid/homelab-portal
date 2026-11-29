@@ -1,0 +1,76 @@
+/* Homelab — generated from tokens.json */
+:root, [data-theme="light"] {
+  --bg: #f7f4f1;
+  --surface: #ffffff;
+  --surface-sunk: #eae1d8;
+  --line: #d3cbc2;
+  --line-strong: #7f766d;
+  --ink: #14161c;
+  --ink-muted: #5a5650;
+  --accent: #00756f;
+  --on-accent: #ffffff;
+  --pop-purple: #583fcf;
+  --on-purple: #ffffff;
+  --pop-teal: #6ef6e3;
+  --pop-yellow: #faca60;
+  --pop-pink: #ff7eb6;
+  --on-pop: #14161c;
+  --ok: #13803a;
+  --warn: #955500;
+  --down: #d6002a;
+  --info: #1664a7;
+  --chart-1: var(--accent);
+  --chart-2: #c2185b;
+  --chart-3: #5a6170;
+  --shadow-sm: 0 1px 2px rgba(20,22,28,0.06), 0 2px 6px rgba(20,22,28,0.05);
+  --shadow-md: inset 0 1px 0 rgba(255,255,255,0.7), 0 1px 2px rgba(20,22,28,0.05), 0 6px 16px rgba(20,22,28,0.07), 0 16px 32px rgba(20,22,28,0.06);
+  --shadow-lg: inset 0 1px 0 rgba(255,255,255,0.7), 0 2px 4px rgba(20,22,28,0.06), 0 12px 28px rgba(20,22,28,0.10), 0 28px 56px rgba(20,22,28,0.08);
+  --shadow-purple: inset 0 1px 0 rgba(255,255,255,0.18), 0 2px 6px rgba(88,63,207,0.25), 0 12px 32px rgba(88,63,207,0.30);
+  --shadow-inset: inset 0 1px 2px rgba(20,22,28,0.10);
+}
+[data-theme="dark"] {
+  --bg: #0d0e12;
+  --surface: #171920;
+  --surface-sunk: #08090c;
+  --line: #2a2d36;
+  --line-strong: #6f7480;
+  --ink: #f4f1ec;
+  --ink-muted: #a3a7b0;
+  --accent: #6ef6e3;
+  --on-accent: #08201f;
+  --pop-purple: #6650e0;
+  --on-purple: #ffffff;
+  --pop-teal: #6ef6e3;
+  --pop-yellow: #faca60;
+  --pop-pink: #ff7eb6;
+  --on-pop: #14161c;
+  --ok: #4fd364;
+  --warn: #faca60;
+  --down: #ff5c56;
+  --info: #56c7ff;
+  --chart-1: var(--accent);
+  --chart-2: #ff7eb6;
+  --chart-3: #b8bcc6;
+  --shadow-sm: 0 1px 2px rgba(0,0,0,0.55), 0 2px 6px rgba(0,0,0,0.35);
+  --shadow-md: inset 0 1px 0 rgba(255,255,255,0.05), 0 1px 2px rgba(0,0,0,0.6), 0 8px 24px rgba(0,0,0,0.45);
+  --shadow-lg: inset 0 1px 0 rgba(255,255,255,0.06), 0 2px 4px rgba(0,0,0,0.6), 0 16px 40px rgba(0,0,0,0.55);
+  --shadow-purple: inset 0 1px 0 rgba(255,255,255,0.14), 0 2px 6px rgba(0,0,0,0.5), 0 12px 36px rgba(102,80,224,0.35);
+  --shadow-inset: inset 0 1px 2px rgba(0,0,0,0.6);
+}
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --font-mono: "Obel Mono", ui-monospace, monospace;
+  --font-sans: Geist, system-ui, sans-serif;
+}
+@font-face { font-family: "Obel Mono"; src: url("fonts/ObelMono-VF.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }
+@font-face { font-family: "Obel Mono"; src: url("fonts/ObelMono-Italic-VF.woff2") format("woff2"); font-weight: 100 900; font-style: italic; font-display: swap; }
+@font-face { font-family: "Geist"; src: url("fonts/Geist-Variable.woff2") format("woff2"); font-weight: 100 900; font-style: normal; font-display: swap; }

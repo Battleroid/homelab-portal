@@ -1,0 +1,325 @@
+{
+  "v": 1,
+  "settings": {
+    "title": "homelab",
+    "probe_job": "probe_https",
+    "default_group": "apps"
+  },
+  "columns": [
+    {
+      "id": "apps",
+      "title": "apps",
+      "tone": "teal"
+    },
+    {
+      "id": "monitoring",
+      "title": "monitoring",
+      "tone": "yellow"
+    },
+    {
+      "id": "links",
+      "title": "links",
+      "tone": "pink"
+    }
+  ],
+  "services": [
+    {
+      "id": "router",
+      "name": "Router",
+      "mono": "rt",
+      "url": "https://192.168.1.1/",
+      "group": "links",
+      "probed": false
+    },
+    {
+      "id": "nas.example.lan",
+      "name": "NAS",
+      "mono": "ns",
+      "url": "https://nas.example.lan/",
+      "group": "apps"
+    },
+    {
+      "id": "grafana.example.lan",
+      "name": "Grafana",
+      "mono": "gf",
+      "url": "https://grafana.example.lan/",
+      "group": "monitoring"
+    },
+    {
+      "id": "prometheus.example.lan",
+      "name": "Prometheus",
+      "mono": "pm",
+      "url": "https://prometheus.example.lan/",
+      "group": "monitoring"
+    }
+  ],
+  "panels": [
+    {
+      "id": "glance",
+      "kind": "metric",
+      "title": "at a glance",
+      "tone": "purple",
+      "xl": true,
+      "w": 0.5,
+      "h": 24,
+      "rotate": 6,
+      "refresh": 30,
+      "slides": [
+        {
+          "label": "/ · free",
+          "query": "min(node_filesystem_avail_bytes{mountpoint=\"/\"})",
+          "unit": "bytes",
+          "chart": "bg",
+          "range": "7d",
+          "delta": true
+        },
+        {
+          "label": "uptime",
+          "query": "time() - node_boot_time_seconds",
+          "unit": "duration",
+          "chart": "none"
+        },
+        {
+          "label": "containers",
+          "query": "count(container_last_seen{name!=\"\"})",
+          "decimals": 0,
+          "chart": "bg",
+          "range": "24h"
+        }
+      ]
+    },
+    {
+      "id": "cpu",
+      "kind": "metric",
+      "tone": "surface",
+      "w": 0.25,
+      "h": 24,
+      "refresh": 15,
+      "slides": [
+        {
+          "label": "cpu · live",
+          "query": "100 * (1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[2m])))",
+          "unit": "%",
+          "decimals": 0,
+          "chart": "line",
+          "range": "1h"
+        }
+      ]
+    },
+    {
+      "id": "load",
+      "kind": "metric",
+      "tone": "surface",
+      "w": 0.25,
+      "h": 24,
+      "refresh": 30,
+      "rotate": 7,
+      "slides": [
+        {
+          "label": "load · 5m",
+          "query": "node_load5",
+          "decimals": 2,
+          "chart": "line",
+          "range": "6h"
+        },
+        {
+          "label": "cpu temp · max",
+          "query": "max(node_hwmon_temp_celsius)",
+          "unit": "°C",
+          "decimals": 0,
+          "chart": "line",
+          "color": 2,
+          "range": "6h"
+        }
+      ]
+    },
+    {
+      "id": "net",
+      "kind": "metric",
+      "tone": "surface",
+      "w": 0.5,
+      "h": 24,
+      "refresh": 15,
+      "slides": [
+        {
+          "label": "net ↓ · live",
+          "query": "sum(rate(node_network_receive_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+          "unit": "bytes/s",
+          "chart": "line",
+          "range": "1h"
+        },
+        {
+          "label": "net ↑ · live",
+          "query": "sum(rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+          "unit": "bytes/s",
+          "chart": "line",
+          "color": 2,
+          "range": "1h"
+        }
+      ]
+    },
+    {
+      "id": "memory",
+      "kind": "metric",
+      "tone": "surface",
+      "w": 0.25,
+      "h": 24,
+      "refresh": 30,
+      "slides": [
+        {
+          "label": "memory · used",
+          "query": "1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
+          "unit": "%",
+          "scale": 100,
+          "decimals": 0,
+          "chart": "line",
+          "range": "6h"
+        }
+      ]
+    },
+    {
+      "id": "checks",
+      "kind": "checks",
+      "title": "checks",
+      "tone": "surface",
+      "w": 0.25,
+      "h": 24,
+      "refresh": 60,
+      "filter": ""
+    }
+  ],
+  "presets": [
+    {
+      "label": "cpu · live",
+      "query": "100 * (1 - avg(rate(node_cpu_seconds_total{mode=\"idle\"}[2m])))",
+      "unit": "%",
+      "decimals": 0,
+      "chart": "line",
+      "range": "1h"
+    },
+    {
+      "label": "memory · used",
+      "query": "1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
+      "unit": "%",
+      "scale": 100,
+      "decimals": 0,
+      "chart": "line",
+      "range": "6h"
+    },
+    {
+      "label": "load · 5m",
+      "query": "node_load5",
+      "decimals": 2,
+      "chart": "line",
+      "range": "6h"
+    },
+    {
+      "label": "uptime",
+      "query": "time() - node_boot_time_seconds",
+      "unit": "duration",
+      "chart": "none"
+    },
+    {
+      "label": "cpu temp · max",
+      "query": "max(node_hwmon_temp_celsius)",
+      "unit": "°C",
+      "decimals": 0,
+      "chart": "line",
+      "color": 2,
+      "range": "6h"
+    },
+    {
+      "label": "disk temp · max",
+      "query": "max(smartctl_device_temperature{temperature_type=\"current\"})",
+      "unit": "°C",
+      "decimals": 0,
+      "chart": "line",
+      "color": 2,
+      "range": "24h"
+    },
+    {
+      "label": "/ · free",
+      "query": "min(node_filesystem_avail_bytes{mountpoint=\"/\"})",
+      "unit": "bytes",
+      "chart": "bg",
+      "range": "7d",
+      "delta": true
+    },
+    {
+      "label": "disk · fullest",
+      "query": "max(1 - node_filesystem_avail_bytes{fstype!~\"tmpfs|overlay|squashfs\"} / node_filesystem_size_bytes{fstype!~\"tmpfs|overlay|squashfs\"})",
+      "unit": "%",
+      "scale": 100,
+      "decimals": 0,
+      "chart": "bg",
+      "range": "7d"
+    },
+    {
+      "label": "zfs arc · size",
+      "query": "node_zfs_arc_size",
+      "unit": "bytes",
+      "chart": "line",
+      "range": "24h"
+    },
+    {
+      "label": "net ↓ · live",
+      "query": "sum(rate(node_network_receive_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+      "unit": "bytes/s",
+      "chart": "line",
+      "range": "1h"
+    },
+    {
+      "label": "net ↑ · live",
+      "query": "sum(rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[2m]))",
+      "unit": "bytes/s",
+      "chart": "line",
+      "color": 2,
+      "range": "1h"
+    },
+    {
+      "label": "containers",
+      "query": "count(container_last_seen{name!=\"\"})",
+      "decimals": 0,
+      "chart": "bg",
+      "range": "24h"
+    },
+    {
+      "label": "ups load",
+      "query": "max(network_ups_tools_ups_load)",
+      "unit": "%",
+      "decimals": 0,
+      "chart": "line",
+      "range": "6h"
+    },
+    {
+      "label": "ups power · live",
+      "query": "sum(network_ups_tools_ups_realpower)",
+      "unit": "W",
+      "decimals": 0,
+      "chart": "line",
+      "color": 2,
+      "range": "6h"
+    },
+    {
+      "label": "ups battery",
+      "query": "min(network_ups_tools_battery_charge)",
+      "unit": "%",
+      "decimals": 0,
+      "chart": "none"
+    },
+    {
+      "label": "requests · 5m",
+      "query": "sum(rate(caddy_http_requests_total[5m])) * 60",
+      "unit": "/min",
+      "decimals": 0,
+      "chart": "line",
+      "range": "6h"
+    },
+    {
+      "label": "cert expiry · soonest",
+      "query": "min(probe_ssl_earliest_cert_expiry) - time()",
+      "unit": "duration",
+      "chart": "none"
+    }
+  ]
+}

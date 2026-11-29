@@ -1,0 +1,22 @@
+# Example inventory variables for seed.json.j2.
+
+# group_vars/all.yml: links that aren't inventory hosts
+portal_services:
+  - { name: Router, url: "https://192.168.1.1/", group: links, mono: rt, probed: false }
+  - { name: Grafana, url: "https://grafana.example.lan/", group: monitoring, mono: gf }
+
+# host_vars/nas.yml: one link for a host
+portal_url: https://nas.example.lan/
+portal_name: NAS
+portal_group: apps
+
+# host_vars/docker1.yml: several links on one host
+portal_links:
+  - { name: Jellyfin, url: "https://jellyfin.example.lan/", group: apps, mono: jf }
+  - { name: Paperless, url: "https://paperless.example.lan/", group: apps, mono: pl }
+
+# With a dynamic inventory plugin you can set these from host metadata instead, e.g. the
+# Proxmox plugin's `compose:` option:
+#   compose:
+#     portal_url: "'https://' ~ proxmox_name ~ '.example.lan/'"
+#     portal_group: "'apps'"

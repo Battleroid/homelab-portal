@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>homelab</title>
+<meta name="color-scheme" content="light dark">
+<link rel="preload" href="ds/fonts/ObelMono-VF.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="ds/tokens.css">
+<link rel="stylesheet" href="ds/bundle.css">
+<link rel="stylesheet" href="portal.css">
+<script>
+  // Apply the saved theme before first paint (no flash). Per browser, light by default.
+  try { var t = JSON.parse(localStorage.getItem('portal-theme')); if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t); } catch (e) {}
+</script>
+<script type="module" src="portal.js"></script>
+</head>
+<body class="hl-root">
+<div class="page">
+  <header class="head">
+    <span class="hl-title">homelab</span>
+    <span class="hl-label clock" id="clock"></span>
+    <div class="hl-toggle lock" role="group" aria-label="Layout lock" title="locked: the layout can't be changed until you switch back to edit"><button type="button" data-lock="0">edit</button><button type="button" data-lock="1">locked</button></div>
+    <div class="hl-toggle theme" role="group" aria-label="Theme"><button type="button" data-set="light">light</button><button type="button" data-set="dark">dark</button></div>
+  </header>
+
+  <label class="hl-search"><input id="q" type="search" placeholder="search links or jump to a host" aria-label="Search links" autocomplete="off"><span class="hl-keys"><span><kbd>/</kbd></span></span></label>
+
+  <main class="cols" id="cols" aria-label="Links"><p class="note">loading…</p></main>
+  <p class="note empty" id="nomatch" hidden>no links match — press esc to clear</p>
+
+  <section class="tiles" id="tiles" aria-label="Metrics"></section>
+
+  <footer class="foot">
+    <div class="hl-keys"><span><kbd>/</kbd>search</span><span><kbd>enter</kbd>open first match</span><span><kbd>t</kbd>theme</span><span><kbd>h</kbd>hidden links</span><span><kbd>drag</kbd>rearrange</span></div>
+    <span class="note">
+      <span id="savestate" role="status">loading</span><span class="sep">·</span><button class="linkbtn" id="showhidden" type="button">hidden · 0</button><span class="edit-only"><span class="sep">·</span><button class="linkbtn" id="addcol" type="button">+ column</button><span class="sep" id="addpanel-sep" hidden>·</span><button class="linkbtn" id="addpanel" type="button" hidden>+ panel</button></span><span class="sep">·</span><button class="linkbtn" id="layout" type="button">layout</button>
+    </span>
+  </footer>
+</div>
+<dialog class="hl-modal" id="modal" aria-labelledby="modal-title"></dialog>
+<noscript><p class="note empty">the portal needs JavaScript.</p></noscript>
+</body>
+</html>

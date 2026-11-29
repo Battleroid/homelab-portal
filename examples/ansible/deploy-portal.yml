@@ -1,0 +1,44 @@
+# Deploys the portal with Docker Compose and keeps seed.json in sync with the inventory.
+# Run it from cron or CI (or after inventory changes) and the page follows along; the
+# browser re-reads seed.json on every load, so no restart is needed.
+#
+#   ansible-playbook -i inventory deploy-portal.yml -e portal_host=docker1
+#
+# Needs the community.docker collection (ansible-galaxy collection install community.docker).
+- name: Portal
+  hosts: "{{ portal_host | default('portal') }}"
+  become: true
+  vars:
+    portal_dir: /opt/portal                              # where the repo lives on the host
+    portal_repo: https://github.com/battleroid/homelab-portal.git
+    portal_version: main
+    portal_repo_dir: "{{ playbook_dir }}/../.."          # local checkout, for the default base seed
+  tasks:
+    - name: Check out the portal
+      ansible.builtin.git:
+        repo: "{{ portal_repo }}"
+        dest: "{{ portal_dir }}"
+        version: "{{ portal_version }}"
+        # config/seed.json is generated below, so a local change there is expected
+        force: true
+      register: portal_git
+
+    - name: Render seed.json from the inventory
+      ansible.builtin.template:
+        src: seed.json.j2
+        dest: "{{ portal_dir }}/config/seed.json"
+        mode: "0644"
+
+    - name: Start the stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ portal_dir }}"
+        state: present
+        pull: missing
+      when: portal_git.changed or (portal_force_up | default(false))
+
+    - name: Pick up a changed state API
+      ansible.builtin.command: docker compose kill -s HUP api
+      args:
+        chdir: "{{ portal_dir }}"
+      when: portal_git.changed
+      changed_when: true

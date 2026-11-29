@@ -1,0 +1,43 @@
+{#- Builds the portal's seed.json from your Ansible inventory.
+
+    Services come from two places:
+      1. `portal_services` (a list, e.g. in group_vars/all.yml), for links that aren't hosts
+      2. every inventory host with a `portal_links` hostvar, so hosts from a dynamic inventory
+         (Proxmox, NetBox, ...) show up as soon as the inventory knows about them:
+           portal_links:
+             - { name: Jellyfin, url: "https://jellyfin.example.lan/", group: apps, mono: jf }
+         A host can also just set `portal_url` (and optionally `portal_name`, `portal_group`,
+         `portal_mono`) for a single link.
+
+    Everything else (settings, columns, panels, presets) comes from `portal_base`, which
+    defaults to the repo's config/seed.json. -#}
+{%- if portal_base is defined -%}
+{%-   set base = portal_base -%}
+{%- else -%}
+{%-   set base = lookup('file', portal_repo_dir ~ '/config/seed.json') | from_json -%}
+{%- endif -%}
+{%- set default_group = (base.settings | default({})).default_group | default(base.columns[0].id) -%}
+{%- set ns = namespace(services=[], seen=[]) -%}
+{%- set candidates = [] -%}
+{%- for s in portal_services | default(base.services | default([])) -%}
+{%-   set _ = candidates.append({'source': 'ansible: portal_services'} | combine(s)) -%}
+{%- endfor -%}
+{%- for h in groups['all'] | sort -%}
+{%-   set hv = hostvars[h] -%}
+{%-   if hv.portal_url is defined -%}
+{%-     set _ = candidates.append({'name': hv.portal_name | default(h), 'url': hv.portal_url,
+            'group': hv.portal_group | default(default_group), 'mono': hv.portal_mono | default(''),
+            'source': 'ansible: ' ~ h}) -%}
+{%-   endif -%}
+{%-   for l in hv.portal_links | default([]) -%}
+{%-     set _ = candidates.append({'source': 'ansible: ' ~ h} | combine(l)) -%}
+{%-   endfor -%}
+{%- endfor -%}
+{%- for s in candidates -%}
+{%-   set id = s.id | default(s.url | urlsplit('netloc') ~ (s.url | urlsplit('path') | regex_replace('/$', ''))) -%}
+{%-   if id not in ns.seen -%}
+{%-     set ns.seen = ns.seen + [id] -%}
+{%-     set ns.services = ns.services + [{'group': default_group, 'mono': ''} | combine(s, {'id': id})] -%}
+{%-   endif -%}
+{%- endfor -%}
+{{ base | combine({'services': ns.services}) | to_nice_json(indent=2) }}
