@@ -12,6 +12,7 @@ Standard library only. SIGHUP re-execs (picks up a new server.py), SIGTERM exits
 import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -28,6 +29,17 @@ LOCK = threading.Lock()
 
 def etag(body):
     return '"%s"' % hashlib.sha256(body).hexdigest()[:32]
+
+
+def plain_etag(tag):
+    """The ETag as this server made it. Compressing proxies change it on the way out
+    (Caddy's `encode` turns "abc" into "abc-zstd", others add a W/ prefix), and
+    browsers send that version back in If-Match."""
+    tag = (tag or "").strip()
+    if tag.startswith("W/"):
+        tag = tag[2:]
+    m = re.fullmatch(r'"([0-9a-f]{32})(?:-[a-z0-9]+)?"', tag)
+    return '"%s"' % m.group(1) if m else tag
 
 
 def read_state():
@@ -125,6 +137,8 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             current = read_state()
             if_match = self.headers.get("If-Match")
+            if if_match and if_match != "*":
+                if_match = plain_etag(if_match)
             if_none = self.headers.get("If-None-Match")
             if if_match and if_match != "*" and (current is None or etag(current) != if_match):
                 return self.error(412, "state changed elsewhere", {"ETag": etag(current)} if current else None)
