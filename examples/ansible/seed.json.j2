@@ -7,7 +7,7 @@
            portal_links:
              - { name: Jellyfin, url: "https://jellyfin.example.lan/", group: apps, mono: jf }
          A host can also just set `portal_url` (and optionally `portal_name`, `portal_group`,
-         `portal_mono`) for a single link.
+         `portal_mono`, `portal_badge`) for a single link.
 
     Everything else (settings, columns, panels, presets) comes from `portal_base`, which
     defaults to the repo's config/seed.json. -#}
@@ -25,9 +25,11 @@
 {%- for h in groups['all'] | sort -%}
 {%-   set hv = hostvars[h] -%}
 {%-   if hv.portal_url is defined -%}
-{%-     set _ = candidates.append({'name': hv.portal_name | default(h), 'url': hv.portal_url,
+{%-     set one = {'name': hv.portal_name | default(h), 'url': hv.portal_url,
             'group': hv.portal_group | default(default_group), 'mono': hv.portal_mono | default(''),
-            'source': 'ansible: ' ~ h}) -%}
+            'source': 'ansible: ' ~ h} -%}
+{%-     if hv.portal_badge is defined -%}{%- set one = one | combine({'badge': hv.portal_badge}) -%}{%- endif -%}
+{%-     set _ = candidates.append(one) -%}
 {%-   endif -%}
 {%-   for l in hv.portal_links | default([]) -%}
 {%-     set _ = candidates.append({'source': 'ansible: ' ~ h} | combine(l)) -%}

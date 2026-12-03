@@ -260,6 +260,11 @@ async function boot() {
     refreshProbes();
     setInterval(refreshProbes, 60000);
   }
+  if (seed.services.some(badgeOf)) {
+    refreshBadges();
+    setInterval(refreshBadges, 60000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - badges.at > 30000) refreshBadges(); });
+  }
 }
 
 // ---------------------------------------------------------------- links
@@ -267,7 +272,7 @@ function linkOf(id) {
   const s = seedById.get(id);
   if (s) {
     const o = state.overrides[id] || {};
-    return { id, name: o.name || s.name, mono: o.mono || s.mono || monoOf(o.name || s.name), url: s.url, source: s.source || s.stack || 'seed.json', probed: !!PROBE_JOB && s.probed !== false, custom: false };
+    return { id, name: o.name || s.name, mono: o.mono || s.mono || monoOf(o.name || s.name), url: s.url, source: s.source || s.stack || 'seed.json', probed: !!PROBE_JOB && s.probed !== false, custom: false, badge: badgeOf(s) };
   }
   const c = state.custom[id];
   return c ? { id, name: c.name, mono: c.mono || monoOf(c.name), url: c.url, probed: false, custom: true } : null;
@@ -281,6 +286,7 @@ function linkHTML(l) {
     `<a class="hl-link" href="${esc(l.url)}">` +
     `<span class="hl-link__mono">${esc(l.mono)}</span>` +
     `<span><span class="hl-link__name">${esc(l.name)}</span><span class="hl-link__host">${esc(shownUrl(l.url))}</span></span>` +
+    (l.badge ? badgeHTML(l) : '') +
     `<span class="hl-status hl-status--glyph" data-state="${st.state}" title="${esc(st.title)}">${esc(st.title)}</span>` +
     `</a><button class="act" type="button" data-act="edit-link" aria-label="Edit ${esc(l.name)}">…</button></li>`;
 }
@@ -778,6 +784,75 @@ function paintChecks(p, tile) {
   list.innerHTML = bad.length
     ? bad.slice(0, 3).map(pr => `<li><span class="hl-status" data-state="${pr.state}">${esc(probeName(pr))}</span><span>${pr.state === 'down' ? 'failing' : esc(pr.secs.toFixed(1) + 's')}</span></li>`).join('')
     : `<li><span class="hl-label">last incident</span><span>${ago === undefined ? '—' : ago === null ? 'none in 7d' : esc(fmtText(ago, { unit: 'duration', decimals: 0 })) + ' ago'}</span></li>`;
+}
+
+// ---------------------------------------------------------------- link badges
+// A seed service may carry `badge: { query, unit, decimals, label }`: a small live value shown
+// next to the link. All badges are fetched in one query, refreshed with the probes.
+let badges = { at: 0, byId: new Map(), error: null };
+
+function badgeOf(s) {
+  const b = s && s.badge;
+  if (!b || typeof b !== 'object' || typeof b.query !== 'string' || !b.query.trim()) return null;
+  return { query: b.query.trim(), unit: typeof b.unit === 'string' ? b.unit : '', decimals: b.decimals ?? '', label: typeof b.label === 'string' ? b.label : '' };
+}
+
+function badgeText(l) {
+  const v = badges.byId.get(l.id);
+  if (v === undefined) return { text: '—', title: badges.at ? 'no data' : 'loading' };
+  if (v instanceof Error) return { text: '—', title: v.message };
+  // units the panels know (bytes, duration, ...) are formatted; anything else is shown as given
+  const sl = { unit: UNITS.some(([u]) => u === l.badge.unit) ? l.badge.unit : 'custom', customUnit: l.badge.unit, decimals: l.badge.decimals };
+  return { text: fmtText(v, sl), title: '' };
+}
+
+function badgeHTML(l) {
+  const b = badgeText(l), title = [l.badge.label, b.title].filter(Boolean).join(' · ');
+  return `<span class="hl-link__badge" data-badge${title ? ` title="${esc(title)}"` : ''}>${esc(b.text)}</span>`;
+}
+
+function badgeLinks() {
+  const out = [];
+  for (const c of state.columns) for (const id of c.items) { const l = linkOf(id); if (l && l.badge) out.push(l); }
+  return out;
+}
+
+// First value of one query (scalar or the first series).
+const firstValue = d => d.resultType === 'scalar' ? +d.result[1] : d.resultType === 'vector' && d.result.length ? +d.result[0].value[1] : undefined;
+
+async function refreshBadges() {
+  if (!state || document.hidden) return;
+  const links = badgeLinks();
+  if (!links.length) return;
+  const byId = new Map();
+  try {
+    // one request: each query tagged with its index, joined with `or`
+    const q = links.map((l, i) => `label_replace((${l.badge.query}), "portal_badge", "${i}", "", "")`).join(' or ');
+    const d = await prom('query', { query: q });
+    for (const r of d.result) {
+      const l = links[+r.metric.portal_badge];
+      if (l && !byId.has(l.id)) byId.set(l.id, +r.value[1]);
+    }
+  } catch (e) {
+    // One bad query fails the whole batch: ask each one on its own, so only it goes blank.
+    await Promise.all(links.map(async l => {
+      try { const v = firstValue(await prom('query', { query: l.badge.query })); if (v !== undefined) byId.set(l.id, v); }
+      catch (err) { byId.set(l.id, err); }
+    }));
+  }
+  badges = { at: Date.now(), byId, error: null };
+  paintBadges();
+}
+
+function paintBadges() {
+  $$('.hl-links > li', colsEl).forEach(li => {
+    const el = $('[data-badge]', li), l = el && linkOf(li.dataset.id);
+    if (!l || !l.badge) return;
+    const b = badgeText(l);
+    el.textContent = b.text;
+    const title = [l.badge.label, b.title].filter(Boolean).join(' · ');
+    if (title) el.title = title; else el.removeAttribute('title');
+  });
 }
 
 // ---------------------------------------------------------------- status panels

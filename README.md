@@ -109,6 +109,28 @@ Prometheus scrape config looks like this:
 The **checks** panel rolls up every probe in that job, optionally filtered by a regex. If
 you don't run blackbox, set `"probe_job": ""` and remove the `checks` panel.
 
+### Link badges
+
+A service can show one small live value next to its link: players online, download speed,
+UPS battery, guest CPU. Add a `badge` to it in the seed:
+
+```jsonc
+{
+  "id": "mc.example.lan", "name": "Minecraft", "url": "https://mc.example.lan/", "group": "apps",
+  "badge": {
+    "query": "sum(minecraft_players_online)",  // the first value it returns is shown
+    "unit": "online",            // a panel unit ("%", "bytes/s", "°C", ...) or any word
+    "decimals": 0,               // optional; default: auto
+    "label": "players online"    // optional tooltip
+  }
+}
+```
+
+Every badge on the page is fetched in one Prometheus request each minute. If one query is
+broken, the others still show and that badge shows `—` with the error as its tooltip. From
+Docker labels, use `portal.badge.query`, `portal.badge.unit`, and so on. From Ansible, put
+`badge` in a `portal_links` / `portal_services` entry, or set `portal_badge` on a host.
+
 ### Status panels
 
 A status panel (`"kind": "status"`) shows one row per series of a PromQL query, each marked
@@ -184,6 +206,7 @@ Containers are picked up from the labels you probably already have:
 | `portal.group=apps` | column id (default: `settings.default_group`) |
 | `portal.mono=gt` | monogram |
 | `portal.probed=false` | no health glyph |
+| `portal.badge.query=...` | a [link badge](#link-badges) (plus `.unit`, `.decimals`, `.label`) |
 | `portal.enable=false` | leave this container off the page |
 
 For example, in another stack's compose file:

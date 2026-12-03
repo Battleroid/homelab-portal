@@ -16,6 +16,8 @@ Other labels (all optional):
   portal.group=apps      column id from seed.json "columns" (default: settings.default_group)
   portal.mono=gt         two-letter monogram
   portal.probed=false    don't look for a blackbox probe (shows "not monitored")
+  portal.badge.query=... a PromQL query whose value is shown next to the link
+  portal.badge.unit=°C   its unit (as in metric panels); also .decimals and .label (tooltip)
 
 With DISCOVER_REQUIRE_LABEL=true only containers with at least one portal.* label are
 considered (proxy labels alone are not enough).
@@ -128,6 +130,22 @@ def service_id(url):
     return (u.netloc + path) or url
 
 
+def label_badge(labels):
+    """A link badge from portal.badge.query (+ .unit, .decimals, .label), or None."""
+    p = PREFIX + ".badge."
+    query = labels.get(p + "query", "").strip()
+    if not query:
+        return None
+    badge = {"query": query}
+    for k in ("unit", "label"):
+        if labels.get(p + k):
+            badge[k] = labels[p + k]
+    dec = labels.get(p + "decimals", "").strip()
+    if dec.isdigit():
+        badge["decimals"] = int(dec)
+    return badge
+
+
 def discover(default_group):
     q = "/containers/json?all=%s" % ("1" if INCLUDE_STOPPED else "0")
     found = []
@@ -152,6 +170,9 @@ def discover(default_group):
         }
         if labels.get(PREFIX + ".probed", "").strip().lower() == "false":
             svc["probed"] = False
+        badge = label_badge(labels)
+        if badge:
+            svc["badge"] = badge
         found.append(svc)
     found.sort(key=lambda s: (s["group"], s["name"].lower()))
     return found

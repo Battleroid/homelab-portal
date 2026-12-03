@@ -35,6 +35,12 @@ body { min-height: 100vh; }
 .hl-links > li { position: relative; }
 .hl-link { padding-right: 56px; }
 .hl-links .hl-status--glyph { position: absolute; right: var(--space-4); top: 50%; transform: translateY(-50%); pointer-events: none; }
+/* link badge: a small live value in the row's third column, left of the glyph */
+.hl-link__badge {
+  font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums;
+  color: var(--ink-muted); white-space: nowrap; max-width: 12ch; overflow: hidden; text-overflow: ellipsis;
+}
+.hl-link:hover .hl-link__badge { color: var(--ink); }
 .hl-links:empty::after { content: "drop links here"; display: block; padding: var(--space-3) var(--space-2); font-family: var(--font-mono); font-size: 12px; color: var(--ink-muted); }
 .hl-col__head button { font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 .hl-col__head button:hover { text-decoration: underline; text-underline-offset: 3px; }
