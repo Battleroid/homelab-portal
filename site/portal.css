@@ -114,6 +114,12 @@ body { min-height: 100vh; }
 .hl-tile__err::before { content: "✕ "; }
 .hl-metric__value [data-v] { white-space: nowrap; }
 
+/* ---- status panel rows: long series names are cut, the value keeps its width ---- */
+.hl-checks--status li > .hl-status { min-width: 0; }
+.hl-checks__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hl-checks--status li > span:last-child { flex: none; white-space: nowrap; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .hl-checks--status li span:last-child { color: inherit; }
+
 
 /* ---- modal ---- */
 .hl-modal {

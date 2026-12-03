@@ -109,6 +109,34 @@ Prometheus scrape config looks like this:
 The **checks** panel rolls up every probe in that job, optionally filtered by a regex. If
 you don't run blackbox, set `"probe_job": ""` and remove the `checks` panel.
 
+### Status panels
+
+A status panel (`"kind": "status"`) shows one row per series of a PromQL query, each marked
+ok, warn or bad by two thresholds, worst first. The header counts what isn't ok. Good uses
+are scrape targets (`up`), guests up or down, backup age per host, a UPS on battery, and pool
+health.
+
+```jsonc
+{
+  "id": "targets",
+  "kind": "status",
+  "title": "scrape targets",
+  "query": "min by (job) (up)",  // an instant vector; each series is a row
+  "name_label": "job",           // the row name. Default: instance, then job
+  "worse": "below",              // "below": bad when value < bad. "above": bad when value > bad
+  "warn": "",                    // optional; "" skips it
+  "bad": 1,
+  "unit": "",                    // same units as metric panels ("bytes", "duration", "%", ...)
+  "decimals": 0,
+  "rows": 8,                     // at most this many rows; fewer if the panel is short
+  "w": 0.25, "h": 32, "refresh": 60
+}
+```
+
+Rows that don't fit are summed up in a last `+n more` row. Since the worst rows come first,
+the hidden ones are never worse than the ones shown. In the page, **…** → type **status**
+gives the same fields, and the query hint lists the labels you can name rows by.
+
 ### Reaching Prometheus
 
 Panels query Prometheus through the portal's own origin (`/prom`), so there's no CORS setup

@@ -27,6 +27,10 @@ const REFRESHES = [10, 15, 30, 60, 300];
 const ROW_PX = 8, GAP_PX = 16, GRID_V = 3;
 const MIN_WPX = 120, MIN_H = 15, MAX_H = 80;     // at least 120px wide; 104px .. 624px tall
 const PANEL_DEFAULTS = { kind: 'metric', title: '', tone: 'surface', xl: false, w: 0.25, h: 24, rotate: 6, refresh: 30, slides: [], filter: '' };
+// Status panels (kind "status"): one row per series of `query`, named by its `name_label` label,
+// judged ok / warn / bad by thresholds. worse "below": bad when value < bad; "above": value > bad.
+const STATUS_DEFAULTS = { query: '', name_label: '', worse: 'below', warn: '', bad: '', unit: '', decimals: '', rows: 8 };
+const STATUS_KEYS = Object.keys(STATUS_DEFAULTS).concat('customUnit');
 const tilePx = h => h * ROW_PX - GAP_PX;
 
 // Grid step (layout modal → grid), for both directions. Heights snap so that height + gap is a
@@ -163,6 +167,11 @@ function normPanel(p) {
   out.h = Math.min(MAX_H, Math.max(MIN_H, Math.round(+out.h) || PANEL_DEFAULTS.h));
   out.slides = (Array.isArray(out.slides) ? out.slides : []).map(sl => Object.assign({}, SLIDE_DEFAULTS, sl));
   if (out.kind === 'metric' && !out.slides.length) out.slides = [Object.assign({}, SLIDE_DEFAULTS)];
+  if (out.kind === 'status') {
+    for (const k in STATUS_DEFAULTS) if (out[k] === undefined || out[k] === null) out[k] = STATUS_DEFAULTS[k];
+    out.worse = out.worse === 'above' ? 'above' : 'below';
+    out.rows = Math.min(50, Math.max(1, Math.round(+out.rows) || STATUS_DEFAULTS.rows));
+  }
   return out;
 }
 
@@ -499,6 +508,11 @@ function tileHTML(p, preview) {
       `<span class="hl-metric__value"><span data-v>—</span><span class="hl-metric__unit" data-u></span></span>` +
       `<span class="hl-tile__err" data-e hidden></span><ul class="hl-checks" data-list></ul></section>`;
   }
+  if (p.kind === 'status') {
+    return `<section ${attrs}>${more}<div class="hl-tile__head"><span class="hl-label">${esc(p.title || 'status')}</span><span data-sum></span></div>` +
+      `<span class="hl-metric__value"><span data-v>—</span><span class="hl-metric__unit" data-u></span></span>` +
+      `<span class="hl-tile__err" data-e hidden></span><ul class="hl-checks hl-checks--status" data-list></ul></section>`;
+  }
   if (p.slides.length > 1) {
     return `<section ${attrs}>${more}<div class="hl-tile__head"><span class="hl-label">${esc(p.title)}</span><span class="hl-rotator__dots"></span></div>` +
       `<div class="hl-rotator" data-interval="${Math.max(3, +p.rotate || 6) * 1000}">` +
@@ -542,6 +556,10 @@ function runTile(p, tile) {
   const tick = async () => {
     if (document.hidden && !tile.dataset.preview) return;
     if (p.kind === 'checks') { paintChecks(p, tile); return; }
+    if (p.kind === 'status') {
+      try { paintStatus(p, tile, await evalStatus(p, rt.abort.signal)); } catch (e) { if (e.name !== 'AbortError') paintStatus(p, tile, null, e); }
+      return;
+    }
     await Promise.all(p.slides.map(async (sl, i) => {
       const el = $(`[data-si="${i}"]`, tile);
       try { paintSlide(el, sl, await evalSlide(sl, rt.abort.signal)); } catch (e) { if (e.name !== 'AbortError') paintSlide(el, sl, null, e); }
@@ -762,6 +780,72 @@ function paintChecks(p, tile) {
     : `<li><span class="hl-label">last incident</span><span>${ago === undefined ? '—' : ago === null ? 'none in 7d' : esc(fmtText(ago, { unit: 'duration', decimals: 0 })) + ' ago'}</span></li>`;
 }
 
+// ---------------------------------------------------------------- status panels
+const STATUS_ORDER = { down: 0, degraded: 1, unknown: 2, up: 3 };
+const STATUS_WORD = { down: 'bad', degraded: 'warn', unknown: 'no value', up: 'ok' };
+
+// ok (up) / warn (degraded) / bad (down) for one value. Empty thresholds are skipped.
+function judge(v, p) {
+  if (!Number.isFinite(v)) return 'unknown';
+  const set = t => t !== '' && t !== null && t !== undefined && Number.isFinite(+t);
+  const past = t => (p.worse === 'above' ? v > +t : v < +t);
+  if (set(p.bad) && past(p.bad)) return 'down';
+  if (set(p.warn) && past(p.warn)) return 'degraded';
+  return 'up';
+}
+
+// The name of one series: its name_label, else instance, else job, else the whole label set.
+function seriesName(m, label) {
+  if (label && m[label] !== undefined) return m[label];
+  if (m.instance !== undefined) return m.instance;
+  if (m.job !== undefined) return m.job;
+  const rest = Object.entries(m).filter(([k]) => k !== '__name__');
+  return rest.length ? rest.map(([k, v]) => k + '=' + v).join(', ') : (m.__name__ || 'value');
+}
+
+async function evalStatus(p, signal) {
+  if (!String(p.query || '').trim()) throw new Error('no query');
+  const d = await prom('query', { query: p.query }, signal);
+  if (d.resultType === 'scalar') return [{ name: p.title || 'value', value: +d.result[1], state: judge(+d.result[1], p) }];
+  if (d.resultType !== 'vector') throw new Error('query must return an instant vector');
+  return d.result.map(r => { const v = +r.value[1]; return { name: seriesName(r.metric, p.name_label), value: v, state: judge(v, p) }; })
+    .sort((a, b) => STATUS_ORDER[a.state] - STATUS_ORDER[b.state] || String(a.name).localeCompare(String(b.name)));
+}
+
+function paintStatus(p, tile, rows, err) {
+  const v = $('[data-v]', tile), u = $('[data-u]', tile), sum = $('[data-sum]', tile), list = $('[data-list]', tile), e = $('[data-e]', tile);
+  if (err) {
+    e.hidden = false; e.textContent = String(err.message || err).slice(0, 160);
+    v.textContent = '—'; u.textContent = ''; sum.innerHTML = ''; list.innerHTML = '';
+    return;
+  }
+  e.hidden = !!rows.length;
+  e.textContent = rows.length ? '' : 'no data';
+  const count = s => rows.filter(r => r.state === s).length;
+  const bad = count('down'), warn = count('degraded'), ok = count('up');
+  v.textContent = rows.length ? ok : '—';
+  u.textContent = rows.length ? '/' + rows.length + ' ok' : '';
+  sum.innerHTML = !rows.length ? ''
+    : bad ? `<span class="hl-status" data-state="down">${bad} bad</span>`
+    : warn ? `<span class="hl-status" data-state="degraded">${warn} warn</span>`
+    : count('unknown') ? `<span class="hl-status" data-state="unknown">${count('unknown')} no value</span>`
+    : '<span class="hl-status" data-state="up">all ok</span>';
+  // Up to p.rows rows, fewer if the tile is too short for them. Worst first, so whatever
+  // doesn't fit is no worse than the last row shown.
+  const draw = max => {
+    const shown = rows.length > max ? rows.slice(0, Math.max(0, max - 1)) : rows;
+    const rest = rows.slice(shown.length), restBad = rest.filter(r => r.state !== 'up').length;
+    list.innerHTML = shown.map(r => `<li><span class="hl-status" data-state="${r.state}" title="${esc(r.name)}"><span class="hl-checks__name">${esc(r.name)}</span></span>` +
+      `<span>${r.state === 'up' ? '' : STATUS_WORD[r.state] + ' · '}${esc(fmtText(r.value, p))}</span></li>`).join('') +
+      (rest.length ? `<li><span class="hl-label">+${rest.length} more</span><span>${restBad ? restBad + ' not ok' : 'all ok'}</span></li>` : '');
+  };
+  let max = Math.min(rows.length, Math.max(1, +p.rows || STATUS_DEFAULTS.rows));
+  draw(max);
+  if (!tile.isConnected) return;
+  const limit = () => tile.getBoundingClientRect().bottom - parseFloat(getComputedStyle(tile).paddingBottom) + 1;
+  while (max > 1 && list.getBoundingClientRect().bottom > limit()) draw(--max);
+}
+
 // ---------------------------------------------------------------- modal plumbing
 const modal = $('#modal');
 let currentEditor = null;
@@ -980,16 +1064,18 @@ function openPanelModal(pid, afterId) {
 
   const panelFields = () =>
     `<fieldset class="fieldset"><legend class="hl-label">panel</legend>` +
-    `<div class="row"><div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['checks', 'health checks']], draft.kind)}</div>` +
+    `<div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['status', 'status'], ['checks', 'health checks']], draft.kind)}</div>` +
+    `<div class="row">` +
     field('width', `<input class="input" name="wpx" type="number" min="${MIN_WPX}" step="${snapPx()}" value="${widthPx(draft.w)}">`, 'px at this window width (kept as a share of the row)') +
     field('height', `<select class="select" name="h">${heightSteps(draft.h).map(n => opt(n, tilePx(n) + 'px', draft.h)).join('')}</select>`,
       `grid step ${snapPx()}px (layout → grid); or drag a panel's corner`) + `</div>` +
     `<div class="field"><span class="hl-label">color</span>${swatches('tone', TILE_TONES, draft.tone)}<span class="field__hint">purple is the hero tile; the design system keeps one per page, first in the row</span></div>` +
-    `<div class="row">` + field('title', `<input class="input" name="title" value="${esc(draft.title)}" placeholder="${draft.kind === 'checks' ? 'checks' : 'shown when rotating'}">`) +
+    `<div class="row">` + field('title', `<input class="input" name="title" value="${esc(draft.title)}" placeholder="${draft.kind === 'metric' ? 'shown when rotating' : draft.kind}">`) +
     field('refresh', `<select class="select" name="refresh">${REFRESHES.map(r => opt(r, r < 60 ? r + 's' : r / 60 + 'm', draft.refresh)).join('')}</select>`) + `</div>` +
     (draft.kind === 'metric'
       ? `<div class="row"><div class="field"><span class="hl-label">number size</span>${seg('xl', [['0', 'regular'], ['1', 'big']], draft.xl ? '1' : '0')}</div>` +
         (draft.slides.length > 1 ? field('rotate every', `<select class="select" name="rotate">${[5, 6, 7, 8, 10, 15].map(r => opt(r, r + 's', draft.rotate)).join('')}</select>`) : '') + `</div>`
+      : draft.kind === 'status' ? ''
       : field('only probes matching', `<input class="input" name="filter" value="${esc(draft.filter)}" placeholder="regex on the url, e.g. lan|git">`, 'blackbox https probes; empty = all of them')) +
     `</fieldset>`;
 
@@ -1019,13 +1105,33 @@ function openPanelModal(pid, afterId) {
       `</div></fieldset>`;
   };
 
+  const statusFields = () => {
+    if (draft.kind !== 'status') return '';
+    const unitSel = UNITS.some(([v]) => v === draft.unit) ? draft.unit : 'custom';
+    return `<fieldset class="fieldset"><legend class="hl-label">status · one row per series</legend>` +
+      field('promql', `<textarea class="textarea" name="s_query" spellcheck="false" placeholder="up{job=&quot;node&quot;}">${esc(draft.query)}</textarea>`, '<span data-qhint>an instant vector; each series becomes a row</span>') +
+      `<div class="row">` + field('row name from label', `<input class="input" name="name_label" value="${esc(draft.name_label)}" placeholder="instance">`, 'falls back to instance, then job') +
+      field('rows shown', `<input class="input" name="rows" type="number" min="1" max="50" value="${esc(draft.rows)}">`, 'worst first') + `</div>` +
+      `<div class="row"><div class="field"><span class="hl-label">worse when the value is</span>${seg('worse', [['below', 'below'], ['above', 'above']], draft.worse)}</div>` +
+      field('warn', `<input class="input" name="warn" inputmode="decimal" value="${esc(draft.warn)}" placeholder="none">`) +
+      field('bad', `<input class="input" name="bad" inputmode="decimal" value="${esc(draft.bad)}" placeholder="none">`) + `</div>` +
+      `<p class="field__hint">${draft.worse === 'above' ? 'bad when value &gt; bad, warn when value &gt; warn' : 'bad when value &lt; bad, warn when value &lt; warn'}; values are compared before unit formatting.</p>` +
+      `<div class="row">` +
+      field('unit', `<select class="select" name="s_unit">${UNITS.map(([v, l]) => opt(v, l, unitSel)).join('')}</select>`) +
+      (unitSel === 'custom' ? field('custom unit', `<input class="input" name="s_customUnit" value="${esc(draft.unit === 'custom' ? draft.customUnit || '' : draft.unit)}" placeholder="/min">`) : '') +
+      field('decimals', `<select class="select" name="s_decimals">${[['', 'auto'], [0, '0'], [1, '1'], [2, '2'], [3, '3']].map(([v, l]) => opt(v, l, draft.decimals)).join('')}</select>`) +
+      `</div></fieldset>`;
+  };
+
   const draw = () => {
-    form.innerHTML = panelFields() + slideFields();
+    form.innerHTML = panelFields() + slideFields() + statusFields();
     bindSeg(form, 'kind', v => {
       draft.kind = v;
       if (v === 'metric' && !draft.slides.length) draft.slides = [Object.assign({}, SLIDE_DEFAULTS)];
+      if (v === 'status') Object.assign(draft, normPanel(Object.assign({ query: 'up', name_label: 'job', bad: 1 }, draft, { kind: 'status' })));
       draw(); preview(true);
     });
+    bindSeg(form, 'worse', v => { draft.worse = v; draw(); preview(true); });
     bindSeg(form, 'xl', v => { draft.xl = v === '1'; preview(true); });
     bindSeg(form, 'tone', v => { draft.tone = v; preview(true); });
     bindSeg(form, 'chart', v => { draft.slides[si].chart = v; draw(); preview(true); });
@@ -1043,6 +1149,20 @@ function openPanelModal(pid, afterId) {
   form.addEventListener('input', e => {
     const t = e.target, n = t.name, sl = draft.slides[si];
     if (!n) return;
+    if (draft.kind === 'status' && /^(s_|name_label$|rows$|warn$|bad$)/.test(n)) {
+      if (n === 's_query') { draft.query = t.value; testQuery(); }
+      else if (n === 's_unit') {
+        if (t.value === 'custom') { draft.customUnit = draft.unit && !UNITS.some(([v]) => v === draft.unit) ? draft.unit : ''; draft.unit = 'custom'; }
+        else { draft.unit = t.value; delete draft.customUnit; }
+        draw(); preview(true);
+        return;
+      } else if (n === 's_customUnit') draft.customUnit = t.value;
+      else if (n === 's_decimals') draft.decimals = t.value === '' ? '' : +t.value;
+      else if (n === 'rows') draft.rows = t.value;
+      else draft[n] = t.value;   // name_label, warn, bad
+      preview();
+      return;
+    }
     if (n === 'title') draft.title = t.value;
     else if (n === 'refresh') draft.refresh = +t.value;
     else if (n === 'h') draft.h = +t.value;
@@ -1079,9 +1199,24 @@ function openPanelModal(pid, afterId) {
     if (!hint) return;
     clearTimeout(qTimer);
     qTimer = setTimeout(async () => {
-      const sl = draft.slides[si];
       if (qAbort) qAbort.abort();
       qAbort = new AbortController();
+      if (draft.kind === 'status') {
+        if (!draft.query.trim()) { hint.parentElement.dataset.state = ''; hint.textContent = 'an instant vector; each series becomes a row'; return; }
+        try {
+          const d = await prom('query', { query: draft.query }, qAbort.signal);
+          if (d.resultType !== 'vector') { hint.parentElement.dataset.state = d.resultType === 'scalar' ? 'ok' : 'error'; hint.textContent = d.resultType === 'scalar' ? '1 value (a scalar has no labels)' : 'not an instant vector'; return; }
+          const labels = [...new Set(d.result.flatMap(r => Object.keys(r.metric)).filter(k => k !== '__name__'))].sort();
+          hint.parentElement.dataset.state = d.result.length ? 'ok' : 'error';
+          hint.textContent = d.result.length ? `${d.result.length} series · labels: ${labels.join(', ') || 'none'}` : 'no series match (yet)';
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+          hint.parentElement.dataset.state = 'error';
+          hint.textContent = String(e.message || e);
+        }
+        return;
+      }
+      const sl = draft.slides[si];
       if (!sl.query.trim()) { hint.parentElement.dataset.state = ''; hint.textContent = 'a promql expression returning a number'; return; }
       try {
         const d = await prom('query', { query: sl.query }, qAbort.signal);
@@ -1103,7 +1238,9 @@ function openPanelModal(pid, afterId) {
     if (b.dataset.do === 'dup') { const c = clone(draft); c.id = uid('p'); state.panels.splice(i + 1, 0, c); }
     if (b.dataset.do === 'save') {
       draft.slides.forEach(sl => { sl.scale = Number(sl.scale) || 1; sl.baseline = sl.baseline === '' || Number.isNaN(+sl.baseline) ? '' : +sl.baseline; });
-      if (draft.kind === 'checks') draft.slides = [];
+      if (draft.kind !== 'metric') draft.slides = [];
+      if (draft.kind !== 'status') STATUS_KEYS.forEach(k => delete draft[k]);
+      else Object.assign(draft, normPanel(draft));
       const after = state.panels.findIndex(p => p.id === afterId);
       if (i >= 0) state.panels[i] = draft;
       else if (after >= 0) state.panels.splice(after + 1, 0, draft);
