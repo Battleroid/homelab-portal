@@ -48,6 +48,9 @@ with no restart needed.
 | `PORTAL_PORT` | `8080` | host port |
 | `PORTAL_ADDRESS` | `:80` | Caddy site address. `:80` means plain HTTP on any hostname. Use a hostname for automatic HTTPS (see [TLS](#tls)) |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | your Prometheus as the `web` container sees it, e.g. `http://192.168.1.10:9090` |
+| `PORTAL_EDIT_AUTH` | `off` | `on` asks for a password to change the layout (see [Security](#security)) |
+| `PORTAL_EDIT_USER` | `admin` | user name for that password |
+| `PORTAL_EDIT_HASH` | | bcrypt hash of the password, in single quotes |
 
 ### `config/seed.json`
 
@@ -351,9 +354,27 @@ curl -s 'localhost:8080/prom/api/v1/query?query=up' | head -c 200; echo
 
 ## Security
 
-The page and API have **no authentication**. Anyone who can reach the port can change the
-layout, and can run read-only PromQL queries against your Prometheus. Keep it on your LAN or
-VPN, or put auth in front of it (`basic_auth` in the Caddyfile, or your proxy's SSO).
+By default the page and API have **no authentication**. Anyone who can reach the port can
+change the layout, and can run read-only PromQL queries against your Prometheus. Keep it on
+your LAN or VPN, or put auth in front of it (your proxy's SSO, for example).
+
+To keep the page open but protect the layout, turn on the edit password:
+
+```bash
+docker compose run --rm --no-deps web caddy hash-password    # type the password twice
+```
+
+```bash
+# .env
+PORTAL_EDIT_AUTH=on
+PORTAL_EDIT_HASH='$2a$14$...'      # the printed hash, in single quotes
+```
+
+Then run `docker compose up -d`. Viewing and the metric panels need nothing. Every change to
+the layout (including the **edit | locked** switch and imports) makes the browser ask for the
+password once per session. A cancelled prompt leaves "not saved · needs the edit password" in
+the footer. `PORTAL_EDIT_AUTH=on` with no hash stops Caddy from starting, so a missing hash
+can't silently leave the layout open.
 Everything in `site/` and `seed.json` is visible to whoever can open the page, so don't put
 secrets there.
 

@@ -4,8 +4,23 @@
 	admin off
 }
 
+# Optional password for changing the layout (PORTAL_EDIT_AUTH=on in .env). Viewing stays open;
+# every write to /api (saves, the edit | locked switch, imports) needs the password.
+(edit-auth-off) {
+}
+(edit-auth-on) {
+	@portal_write {
+		path /api/*
+		not method GET HEAD
+	}
+	basic_auth @portal_write {
+		{$PORTAL_EDIT_USER:admin} {$PORTAL_EDIT_HASH}
+	}
+}
+
 {$PORTAL_ADDRESS::80} {
 	encode zstd gzip
+	import edit-auth-{$PORTAL_EDIT_AUTH:off}
 
 	# Layout persistence (GET/PUT /api/state).
 	handle /api/* {

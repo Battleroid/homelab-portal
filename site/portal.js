@@ -186,10 +186,10 @@ function save() {
   store.set(CACHE_KEY, state);
   setSaveState('saving…');
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(flush, 400);
+  saveTimer = setTimeout(() => flush(), 400);
 }
 
-async function flush() {
+async function flush(unloading) {
   clearTimeout(saveTimer);
   if (!dirty) return;
   const headers = { 'Content-Type': 'application/json' };
@@ -197,11 +197,12 @@ async function flush() {
   let r;
   try {
     const body = JSON.stringify(state);
-    // keepalive lets a save started by closing the tab finish (browsers cap it at 64 KB)
-    r = await fetch(API, { method: 'PUT', headers, body, keepalive: body.length < 60000 });
+    // keepalive lets a save started by closing the tab finish (browsers cap it at 64 KB). Only
+    // then: a keepalive request can't show the browser's password prompt (PORTAL_EDIT_AUTH).
+    r = await fetch(API, { method: 'PUT', headers, body, keepalive: !!unloading && body.length < 60000 });
   } catch (e) {
     setSaveState('offline · kept in this browser, retrying', 'error');
-    saveTimer = setTimeout(flush, 15000);
+    saveTimer = setTimeout(() => flush(), 15000);
     return;
   }
   if (r.ok) {
@@ -214,6 +215,10 @@ async function flush() {
     dirty = false;
     renderAll();
     setSaveState('changed elsewhere · reloaded that version', 'error');
+  } else if (r.status === 401) {
+    // PORTAL_EDIT_AUTH is on and the password prompt was cancelled (or wrong). The change stays
+    // in this browser's copy; the next change asks again.
+    setSaveState('not saved · needs the edit password', 'error');
   } else {
     let msg = 'http ' + r.status;
     try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -1444,7 +1449,7 @@ $('#showhidden').addEventListener('click', () => state && openHiddenModal());
 $('#addcol').addEventListener('click', () => state && !locked() && addColumn());
 $('#addpanel').addEventListener('click', () => state && !locked() && openPanelModal(null));
 $('#layout').addEventListener('click', () => state && openLayoutModal());
-window.addEventListener('beforeunload', () => { if (dirty) flush(); });
+window.addEventListener('beforeunload', () => { if (dirty) flush(true); });
 
 function renderAll() { renderCols(); renderPanels(); applyLock(); }
 $$('.lock [data-lock]').forEach(b => b.addEventListener('click', () => setLocked(b.dataset.lock === '1')));

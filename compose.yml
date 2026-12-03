@@ -10,6 +10,9 @@ services:
     environment:
       PORTAL_ADDRESS: ${PORTAL_ADDRESS:-:80}
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      PORTAL_EDIT_AUTH: ${PORTAL_EDIT_AUTH:-off}
+      PORTAL_EDIT_USER: ${PORTAL_EDIT_USER:-admin}
+      PORTAL_EDIT_HASH: ${PORTAL_EDIT_HASH:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./site:/srv/site:ro
