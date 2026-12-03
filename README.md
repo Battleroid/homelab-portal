@@ -349,6 +349,10 @@ curl -s 'localhost:8080/prom/api/v1/query?query=up' | head -c 200; echo
   with `docker compose kill -s HUP api`, and page changes are live right away.
 - **Concurrent edits:** saves are conditional (ETag). If another browser saved in between,
   the page loads that version instead of overwriting it, and says so in the footer.
+- **Prometheus down:** panels, status rows and link badges keep their last good values,
+  faded, with "▲ stale since 14:02" (the error is in its tooltip). Health glyphs turn to
+  ○ with the same tooltip, and the alerts strip says "alerts unknown". A page opened while
+  Prometheus is down has no old values to show, so it shows the error instead.
 - **Offline:** if the API is unreachable, the page shows the browser's last copy and retries
   the save every 15 s.
 

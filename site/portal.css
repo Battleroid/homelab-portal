@@ -56,6 +56,16 @@ a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
   color: var(--ink-muted); white-space: nowrap; max-width: 12ch; overflow: hidden; text-overflow: ellipsis;
 }
 .hl-link:hover .hl-link__badge { color: var(--ink); }
+
+/* ---- stale data: Prometheus stopped answering; the last good values stay, faded, and the
+   note under them says since when (▲ + words, not just the fade) ---- */
+.hl-tile [data-stale] :is(.hl-metric__value, .hl-spark),
+.hl-tile[data-stale] :is(.hl-metric__value, .hl-checks) { opacity: 0.45; }
+:is(.hl-tile__err, .hl-metric__delta)[data-kind="stale"] { color: var(--warn); }
+:is(.hl-tile__err, .hl-metric__delta)[data-kind="stale"]::before { content: "▲ "; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .hl-metric__delta[data-kind="stale"] { color: inherit; }
+.hl-link__badge[data-stale] { opacity: 0.55; }
+.hl-link__badge[data-stale]::after { content: " ?"; }
 .hl-links:empty::after { content: "drop links here"; display: block; padding: var(--space-3) var(--space-2); font-family: var(--font-mono); font-size: 12px; color: var(--ink-muted); }
 .hl-col__head button { font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 .hl-col__head button:hover { text-decoration: underline; text-underline-offset: 3px; }

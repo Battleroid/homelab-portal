@@ -415,13 +415,35 @@ q.addEventListener('keydown', e => {
 });
 
 // ---------------------------------------------------------------- prometheus
+// Errors where Prometheus (or the way to it) is down, rather than a bad query, carry
+// `unreachable`: panels then keep their last good value, marked stale.
+function unreachable(msg) { const e = new Error(msg); e.unreachable = true; return e; }
 async function prom(path, params, signal) {
-  const r = await fetch(PROM + path + '?' + new URLSearchParams(params), { signal, cache: 'no-store' });
+  let r;
+  try { r = await fetch(PROM + path + '?' + new URLSearchParams(params), { signal, cache: 'no-store' }); }
+  catch (e) { if (e.name === 'AbortError') throw e; throw unreachable('prometheus not answering'); }
   let j = null;
   try { j = await r.json(); } catch (e) { /* not json */ }
+  if (!j && r.status >= 500) throw unreachable('prometheus not answering (http ' + r.status + ')');
   if (!r.ok || !j || j.status !== 'success') throw new Error((j && j.error) || 'prometheus: http ' + r.status);
   return j.data;
 }
+
+// Last good result per panel slide / status panel, so a Prometheus outage shows the old
+// value marked stale (with its time) instead of passing it off as current.
+const lastGood = new Map();   // key -> { q, v, at }
+function hhmm(ts) {
+  const d = new Date(ts);
+  const day = d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString('en-US', { day: 'numeric', month: 'short' }).toLowerCase() + ' ';
+  return day + d.toTimeString().slice(0, 5);
+}
+function showStale(e, err, at) {
+  e.hidden = false;
+  e.dataset.kind = 'stale';
+  e.textContent = `stale since ${hhmm(at)}`;
+  e.title = String(err.message || err);
+}
+function clearStale(e) { delete e.dataset.kind; e.removeAttribute('title'); }
 
 // One number (first series) plus, if wanted, its history over the slide's range.
 async function evalSlide(sl, signal) {
@@ -543,6 +565,8 @@ function tileHTML(p, preview) {
 
 function paintSlide(el, sl, res, err) {
   const v = $('[data-v]', el), u = $('[data-u]', el), d = $('[data-d]', el), e = $('[data-e]', el), sp = $('[data-sp]', el);
+  clearStale(e);
+  if (d) clearStale(d);
   if (err) {
     e.hidden = false; e.textContent = String(err.message || err).slice(0, 160);
     v.textContent = '—'; u.textContent = '';
@@ -574,12 +598,42 @@ function runTile(p, tile) {
     if (document.hidden && !tile.dataset.preview) return;
     if (p.kind === 'checks') { paintChecks(p, tile); return; }
     if (p.kind === 'status') {
-      try { paintStatus(p, tile, await evalStatus(p, rt.abort.signal)); } catch (e) { if (e.name !== 'AbortError') paintStatus(p, tile, null, e); }
+      const key = p.id + ':status';
+      try {
+        const rows = await evalStatus(p, rt.abort.signal);
+        lastGood.set(key, { q: p.query, v: rows, at: Date.now() });
+        delete tile.dataset.stale;
+        paintStatus(p, tile, rows);
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+        const lg = lastGood.get(key);
+        if (e.unreachable && lg && lg.q === p.query) { tile.dataset.stale = ''; paintStatus(p, tile, lg.v, null, { err: e, at: lg.at }); }
+        else { delete tile.dataset.stale; paintStatus(p, tile, null, e); }
+      }
       return;
     }
     await Promise.all(p.slides.map(async (sl, i) => {
-      const el = $(`[data-si="${i}"]`, tile);
-      try { paintSlide(el, sl, await evalSlide(sl, rt.abort.signal)); } catch (e) { if (e.name !== 'AbortError') paintSlide(el, sl, null, e); }
+      const el = $(`[data-si="${i}"]`, tile), key = p.id + ':' + i;
+      try {
+        const res = await evalSlide(sl, rt.abort.signal);
+        lastGood.set(key, { q: sl.query, v: res, at: Date.now() });
+        delete el.dataset.stale;
+        paintSlide(el, sl, res);
+      } catch (e) {
+        if (e.name === 'AbortError') return;
+        const lg = lastGood.get(key);
+        if (e.unreachable && lg && lg.q === sl.query) {
+          paintSlide(el, sl, lg.v);
+          el.dataset.stale = '';
+          // the note takes the change-over-window line (just under the number, always in view;
+          // that history is stale too) rather than the error line, which a big number can push out
+          const d = $('[data-d]', el), note = $('[data-e]', el);
+          note.hidden = true;
+          d.dataset.trend = '';
+          showStale(d, e, lg.at);
+        }
+        else { delete el.dataset.stale; paintSlide(el, sl, null, e); }
+      }
     }));
   };
   tick();
@@ -737,17 +791,20 @@ async function refreshProbes() {
       byUrl.set(url, { url, host: hostOf(url), state: !up ? 'down' : s > SLOW_PROBE_S ? 'degraded' : 'up', secs: s });
     });
     probes = Object.assign({}, probes, { at: Date.now(), byUrl, error: null });
-    // last time any probe failed, within a week (refreshed every 10 minutes)
-    if (!probes.incidentAt || Date.now() - probes.incidentAt > 600000) {
+  } catch (e) {
+    // probes.at stays the time of the last good answer: glyphs and checks show stale from then
+    probes = Object.assign({}, probes, { error: e });
+  }
+  // last time any probe failed, within a week (refreshed every 10 minutes)
+  if (!probes.error && (!probes.incidentAt || Date.now() - probes.incidentAt > 600000)) {
+    try {
       const now = Date.now() / 1000;
       const rng = await prom('query_range', { query: `min(${PROBE_QUERY()})`, start: now - 7 * 86400, end: now, step: 600 });
       const vals = rng.result.length ? rng.result[0].values : [];
       const last = [...vals].reverse().find(v => +v[1] < 1);
       probes.lastIncident = last ? now - last[0] : null;
       probes.incidentAt = Date.now();
-    }
-  } catch (e) {
-    probes = Object.assign({}, probes, { error: e });
+    } catch (e) { /* keep the previous answer; tried again next round */ }
   }
   // link glyphs
   $$('.hl-links > li', colsEl).forEach(li => {
@@ -765,6 +822,7 @@ async function refreshProbes() {
 
 function linkStatus(l) {
   if (!l.probed) return { state: 'unknown', title: 'not monitored' };
+  if (probes.error && probes.at) return { state: 'unknown', title: `stale since ${hhmm(probes.at)} · ${probes.error.message || probes.error}` };
   const pr = probes.byUrl.get(l.url) || [...probes.byUrl.values()].find(p => p.host === hostOf(l.url));
   if (!pr) return { state: 'unknown', title: probes.at ? 'no probe' : 'checking' };
   return { state: pr.state, title: pr.state === 'degraded' ? `slow (${pr.secs.toFixed(1)}s)` : pr.state };
@@ -780,6 +838,8 @@ function paintChecks(p, tile) {
   if (!PROBE_JOB) { e.hidden = false; e.textContent = 'probes are off (settings.probe_job in seed.json)'; return; }
   if (probes.error && !probes.at) { e.hidden = false; e.textContent = String(probes.error.message || probes.error); return; }
   if (!probes.at) return;
+  clearStale(e);
+  delete tile.dataset.stale;
   let re = null;
   try { re = p.filter ? new RegExp(p.filter) : null; e.hidden = true; } catch (err) { e.hidden = false; e.textContent = 'filter: ' + err.message; return; }
   const all = [...probes.byUrl.values()].filter(pr => !re || re.test(pr.url));
@@ -795,6 +855,12 @@ function paintChecks(p, tile) {
   list.innerHTML = bad.length
     ? bad.slice(0, 3).map(pr => `<li><span class="hl-status" data-state="${pr.state}">${esc(probeName(pr))}</span><span>${pr.state === 'down' ? 'failing' : esc(pr.secs.toFixed(1) + 's')}</span></li>`).join('')
     : `<li><span class="hl-label">last incident</span><span>${ago === undefined ? '—' : ago === null ? 'none in 7d' : esc(fmtText(ago, { unit: 'duration', decimals: 0 })) + ' ago'}</span></li>`;
+  if (probes.error) {
+    // the numbers are from the last good answer; don't let "all up" pass for current
+    sum.innerHTML = '<span class="hl-status" data-state="unknown">stale</span>';
+    tile.dataset.stale = '';
+    showStale(e, probes.error, probes.at);
+  }
 }
 
 // ---------------------------------------------------------------- alerts strip
@@ -848,12 +914,13 @@ function badgeText(l) {
   if (v instanceof Error) return { text: '—', title: v.message };
   // units the panels know (bytes, duration, ...) are formatted; anything else is shown as given
   const sl = { unit: UNITS.some(([u]) => u === l.badge.unit) ? l.badge.unit : 'custom', customUnit: l.badge.unit, decimals: l.badge.decimals };
+  if (typeof v === 'object') return { text: fmtText(v.stale, sl), title: `stale since ${hhmm(v.at)} · ${v.err.message}`, stale: true };
   return { text: fmtText(v, sl), title: '' };
 }
 
 function badgeHTML(l) {
   const b = badgeText(l), title = [l.badge.label, b.title].filter(Boolean).join(' · ');
-  return `<span class="hl-link__badge" data-badge${title ? ` title="${esc(title)}"` : ''}>${esc(b.text)}</span>`;
+  return `<span class="hl-link__badge" data-badge${b.stale ? ' data-stale' : ''}${title ? ` title="${esc(title)}"` : ''}>${esc(b.text)}</span>`;
 }
 
 function badgeLinks() {
@@ -882,7 +949,13 @@ async function refreshBadges() {
     // One bad query fails the whole batch: ask each one on its own, so only it goes blank.
     await Promise.all(links.map(async l => {
       try { const v = firstValue(await prom('query', { query: l.badge.query })); if (v !== undefined) byId.set(l.id, v); }
-      catch (err) { byId.set(l.id, err); }
+      catch (err) {
+        // Prometheus down: keep the last value, marked stale from when it was fetched
+        const old = badges.byId.get(l.id);
+        if (err.unreachable && typeof old === 'number') byId.set(l.id, { stale: old, at: badges.at, err });
+        else if (err.unreachable && old && old.stale !== undefined) byId.set(l.id, Object.assign({}, old, { err }));
+        else byId.set(l.id, err);
+      }
     }));
   }
   badges = { at: Date.now(), byId, error: null };
@@ -895,6 +968,7 @@ function paintBadges() {
     if (!l || !l.badge) return;
     const b = badgeText(l);
     el.textContent = b.text;
+    el.toggleAttribute('data-stale', !!b.stale);
     const title = [l.badge.label, b.title].filter(Boolean).join(' · ');
     if (title) el.title = title; else el.removeAttribute('title');
   });
@@ -932,8 +1006,10 @@ async function evalStatus(p, signal) {
     .sort((a, b) => STATUS_ORDER[a.state] - STATUS_ORDER[b.state] || String(a.name).localeCompare(String(b.name)));
 }
 
-function paintStatus(p, tile, rows, err) {
+// stale: { err, at } when `rows` are the last good ones and Prometheus isn't answering.
+function paintStatus(p, tile, rows, err, stale) {
   const v = $('[data-v]', tile), u = $('[data-u]', tile), sum = $('[data-sum]', tile), list = $('[data-list]', tile), e = $('[data-e]', tile);
+  clearStale(e);
   if (err) {
     e.hidden = false; e.textContent = String(err.message || err).slice(0, 160);
     v.textContent = '—'; u.textContent = ''; sum.innerHTML = ''; list.innerHTML = '';
@@ -950,6 +1026,11 @@ function paintStatus(p, tile, rows, err) {
     : warn ? `<span class="hl-status" data-state="degraded">${warn} warn</span>`
     : count('unknown') ? `<span class="hl-status" data-state="unknown">${count('unknown')} no value</span>`
     : '<span class="hl-status" data-state="up">all ok</span>';
+  if (stale) {
+    // last good rows: don't let "all ok" pass for current
+    sum.innerHTML = '<span class="hl-status" data-state="unknown">stale</span>';
+    showStale(e, stale.err, stale.at);
+  }
   // Up to p.rows rows, fewer if the tile is too short for them. Worst first, so whatever
   // doesn't fit is no worse than the last row shown.
   const draw = max => {
