@@ -409,6 +409,11 @@ function filter() {
   nomatch.hidden = shown > 0 || !v;
 }
 q.addEventListener('input', filter);
+// the full placeholder is cut mid-word on a phone
+const narrow = matchMedia('(max-width: 560px)'), fullPlaceholder = q.placeholder;
+const fitPlaceholder = () => { q.placeholder = narrow.matches ? 'search links' : fullPlaceholder; };
+fitPlaceholder();
+narrow.addEventListener('change', fitPlaceholder);
 q.addEventListener('keydown', e => {
   if (e.key === 'Enter') { const a = $('.hl-links > li:not([hidden]) a', colsEl); if (a) a.focus(); }
   if (e.key === 'Escape') { q.value = ''; filter(); q.blur(); }
@@ -1265,7 +1270,7 @@ function openPanelModal(pid, afterId) {
 
   const panelFields = () =>
     `<fieldset class="fieldset"><legend class="hl-label">panel</legend>` +
-    `<div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['status', 'status'], ['checks', 'health checks']], draft.kind)}</div>` +
+    `<div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['status', 'status'], ['checks', 'checks']], draft.kind)}</div>` +
     `<div class="row">` +
     field('width', `<input class="input" name="wpx" type="number" min="${MIN_WPX}" step="${snapPx()}" value="${widthPx(draft.w)}">`, 'px at this window width (kept as a share of the row)') +
     field('height', `<select class="select" name="h">${heightSteps(draft.h).map(n => opt(n, tilePx(n) + 'px', draft.h)).join('')}</select>`,

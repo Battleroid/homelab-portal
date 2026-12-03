@@ -259,8 +259,19 @@ a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
   .tiles .hl-tile { grid-column: auto; }
   .hl-metric--xl .hl-metric__value { font-size: 52px; line-height: 56px; }
   .head .clock { display: none; }
-  .head .lock { margin-left: auto; }
+  /* the two switches don't fit beside the title: both keep to the right, the theme on a second line */
+  .head .lock, .head .theme { margin-left: auto; }
   .hl-modal__body, .hl-modal__head, .hl-modal__foot { padding-left: var(--space-4); padding-right: var(--space-4); }
+  /* footer buttons wrap instead of pushing "save" off the screen */
+  .hl-modal__foot { flex-wrap: wrap; }
+  .hl-modal__foot .btn--primary { margin-left: auto; }
+  .alert-strip__link { padding: var(--space-2) var(--space-3); }
 }
-@media (hover: none) { .act, .hl-col__head .hl-col__plus { opacity: 1; } .tile-resize { display: none; } }
+.seg button { white-space: nowrap; }
+@media (hover: none) {
+  .act, .hl-col__head .hl-col__plus { opacity: 1; }
+  .tile-resize { display: none; }
+  /* touch screens: the keyboard shortcuts and drag hints don't apply */
+  .foot > .hl-keys { display: none; }
+}
 @media (prefers-reduced-motion: reduce) { .btn, .act { transition: none; } }
