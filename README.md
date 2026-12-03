@@ -109,6 +109,23 @@ Prometheus scrape config looks like this:
 The **checks** panel rolls up every probe in that job, optionally filtered by a regex. If
 you don't run blackbox, set `"probe_job": ""` and remove the `checks` panel.
 
+### Alerts strip
+
+A line under the header that only appears while something is wrong. Set it in `settings`:
+
+```jsonc
+"settings": {
+  "alert_query": "count(up == 0)",                    // shown while this sums to more than 0
+  "alert_url": "https://grafana.example.lan/alerting/list",  // optional: the strip links here
+  "alert_text": "{n} targets down"                    // optional; default "{n} alerts firing"
+}
+```
+
+Any PromQL that counts problems works, e.g. `sum(ALERTS{alertstate="firing"})` if Prometheus
+evaluates alert rules, or a firing-alerts gauge from Grafana's own metrics. It's checked
+every minute. If the query fails or Prometheus doesn't answer, the strip says "alerts
+unknown" with the error, so it never looks like an all-clear.
+
 ### Link badges
 
 A service can show one small live value next to its link: players online, download speed,

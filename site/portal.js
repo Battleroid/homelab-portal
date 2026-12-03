@@ -260,6 +260,12 @@ async function boot() {
     refreshProbes();
     setInterval(refreshProbes, 60000);
   }
+  if (typeof settings.alert_query === 'string' && settings.alert_query.trim()) {
+    alertCfg = { query: settings.alert_query.trim(), url: settings.alert_url ? safeUrl(settings.alert_url) : null, text: typeof settings.alert_text === 'string' ? settings.alert_text : '' };
+    refreshAlerts();
+    setInterval(refreshAlerts, 60000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAlerts(); });
+  }
   if (seed.services.some(badgeOf)) {
     refreshBadges();
     setInterval(refreshBadges, 60000);
@@ -784,6 +790,40 @@ function paintChecks(p, tile) {
   list.innerHTML = bad.length
     ? bad.slice(0, 3).map(pr => `<li><span class="hl-status" data-state="${pr.state}">${esc(probeName(pr))}</span><span>${pr.state === 'down' ? 'failing' : esc(pr.secs.toFixed(1) + 's')}</span></li>`).join('')
     : `<li><span class="hl-label">last incident</span><span>${ago === undefined ? '—' : ago === null ? 'none in 7d' : esc(fmtText(ago, { unit: 'duration', decimals: 0 })) + ' ago'}</span></li>`;
+}
+
+// ---------------------------------------------------------------- alerts strip
+// settings.alert_query: a strip under the header while it sums to more than 0 (e.g. firing alerts,
+// or count(up == 0)). settings.alert_url makes it a link; settings.alert_text words it ("{n}" = the number).
+let alertCfg = null;
+const alertsEl = $('#alerts');
+
+async function refreshAlerts() {
+  if (!alertCfg || document.hidden) return;
+  let n;
+  try {
+    const d = await prom('query', { query: alertCfg.query });
+    n = d.resultType === 'scalar' ? +d.result[1] : d.resultType === 'vector' ? d.result.reduce((a, r) => a + (+r.value[1] || 0), 0) : NaN;
+    if (!Number.isFinite(n)) throw new Error('alert_query must return a number or an instant vector');
+  } catch (e) {
+    // a broken query or an unreachable Prometheus must not look like "all clear"
+    paintAlerts('unknown', 'alerts unknown · ' + String(e.message || e).slice(0, 120));
+    return;
+  }
+  if (n <= 0) { paintAlerts(null); return; }
+  const count = Math.round(n * 100) / 100;
+  const text = alertCfg.text ? alertCfg.text.replace(/\{n\}/g, count) : count === 1 ? '1 alert firing' : count + ' alerts firing';
+  paintAlerts('down', text);
+}
+
+function paintAlerts(state, text) {
+  if (!state) { alertsEl.hidden = true; alertsEl.replaceChildren(); return; }
+  const inner = `<span class="hl-status" data-state="${state}">${esc(text)}</span>`;
+  alertsEl.dataset.state = state;
+  alertsEl.innerHTML = alertCfg.url && state === 'down'
+    ? `<a class="alert-strip__link" href="${esc(alertCfg.url)}">${inner}<span class="alert-strip__go">${esc(shownUrl(alertCfg.url))} →</span></a>`
+    : `<span class="alert-strip__link">${inner}</span>`;
+  alertsEl.hidden = false;
 }
 
 // ---------------------------------------------------------------- link badges

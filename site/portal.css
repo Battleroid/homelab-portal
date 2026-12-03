@@ -35,6 +35,21 @@ body { min-height: 100vh; }
 .hl-links > li { position: relative; }
 .hl-link { padding-right: 56px; }
 .hl-links .hl-status--glyph { position: absolute; right: var(--space-4); top: 50%; transform: translateY(-50%); pointer-events: none; }
+/* ---- alerts strip: under the header while settings.alert_query is above 0 ---- */
+.alert-strip[hidden] { display: none; }
+.alert-strip__link {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface); color: inherit; text-decoration: none;
+  border: 1px solid var(--line); border-left: 4px solid var(--down); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+.alert-strip[data-state="unknown"] .alert-strip__link { border-left-color: var(--info); }
+.alert-strip .hl-status { font-size: 13px; font-weight: 600; }
+.alert-strip[data-state="unknown"] .hl-status { font-weight: 400; overflow-wrap: anywhere; }
+.alert-strip__go { font-family: var(--font-mono); font-size: 12px; line-height: 16px; color: var(--ink-muted); }
+a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
+
 /* link badge: a small live value in the row's third column, left of the glyph */
 .hl-link__badge {
   font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums;
