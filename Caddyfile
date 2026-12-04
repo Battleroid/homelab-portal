@@ -1,5 +1,5 @@
-# Serves the portal: the static page, the state API under /api, and Prometheus'
-# read-only query endpoints under /prom. Settings come from .env (see .env.example).
+# Serves the portal: the static page, the state API under /api, Prometheus' read-only query
+# endpoints under /prom and Loki's log query under /loki. Settings come from .env (see .env.example).
 {
 	admin off
 }
@@ -33,6 +33,21 @@
 		@not_query not path /api/v1/query /api/v1/query_range
 		respond @not_query "Not found" 404
 		reverse_proxy {$PROMETHEUS_URL:http://prometheus:9090} {
+			header_up Host {upstream_hostport}
+		}
+	}
+
+	# Log panels read Loki the same way: only GET query_range gets through. Without LOKI_URL
+	# the route answers 404 "logs not configured" (the panel says so). Loki's own paths start
+	# with /loki too, so the prefix stays.
+	handle /loki/* {
+		@loki_off expression `"{$LOKI_URL}" == ""`
+		respond @loki_off `{"status":"error","error":"logs not configured"}` 404
+		@not_query not path /loki/api/v1/query_range
+		respond @not_query "Not found" 404
+		@not_get not method GET HEAD
+		respond @not_get "Method not allowed" 405
+		reverse_proxy {$LOKI_URL:http://loki-not-configured.invalid} {
 			header_up Host {upstream_hostport}
 		}
 	}

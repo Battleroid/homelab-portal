@@ -48,6 +48,7 @@ with no restart needed.
 | `PORTAL_PORT` | `8080` | host port |
 | `PORTAL_ADDRESS` | `:80` | Caddy site address. `:80` means plain HTTP on any hostname. Use a hostname for automatic HTTPS (see [TLS](#tls)) |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | your Prometheus as the `web` container sees it, e.g. `http://192.168.1.10:9090` |
+| `LOKI_URL` | | your Loki, for [log panels](#log-panels), e.g. `http://192.168.1.11:3100`. Unset: log panels say "logs not configured" |
 | `PORTAL_EDIT_AUTH` | `off` | `on` asks for a password to change the layout (see [Security](#security)) |
 | `PORTAL_EDIT_USER` | `admin` | user name for that password |
 | `PORTAL_EDIT_HASH` | | bcrypt hash of the password, in single quotes |
@@ -178,6 +179,55 @@ health.
 Rows that don't fit are summed up in a last `+n more` row. Since the worst rows come first,
 the hidden ones are never worse than the ones shown. In the page, **…** → type **status**
 gives the same fields, and the query hint lists the labels you can name rows by.
+
+### Log panels
+
+A log panel (`"kind": "logs"`) shows recent lines from Loki, newest first, and polls for new
+ones every few seconds. Each stream is a LogQL query and becomes a tab. A row is the time, a
+short source (a label such as `appname`, `unit` or `hostname`) and the line, cut to one row;
+click a row for the whole line. Level words (error, fail, warn, …) are colored. The box at
+the top filters the lines in the browser. While the pointer is over the panel it holds still
+and counts what arrived ("paused · 3 new").
+
+```jsonc
+{
+  "id": "logs",
+  "kind": "logs",
+  "title": "logs",            // shown when there is one stream; tabs otherwise
+  "place": "links",           // "links": next to the link columns (below). "panels": in the panel grid
+  "h": 44, "refresh": 10,     // height in grid rows (8px each), seconds between polls
+  "streams": [
+    {
+      "label": "errors",                                            // the tab name
+      "query": "{job=\"syslog\"} |~ \"(?i)error|fail\"",            // a log query, not a metric query
+      "limit": 50,                                                  // lines kept; at most 200
+      "source": ""                                                  // label shown per line; "" = appname, unit, container, hostname or job
+    },
+    { "label": "backups", "query": "{unit=\"pvescheduler.service\"} |= \"Backup\"", "source": "unit" }
+  ]
+}
+```
+
+With `"place": "links"` the panel sits in the grid of link columns and takes the cells the
+last row leaves empty: with four columns, the two next to the fourth. If the last row is
+full it gets a row of its own. Its width follows from that, and its height is `h`. With
+`"place": "panels"` it's an ordinary panel you can drag and resize. In the page, **…** →
+type **logs** gives the same fields, and the query hint lists the labels a stream has.
+
+The first fetch looks back 24 hours; later ones ask only for lines newer than the newest one
+shown (with a two-minute overlap for lines that arrive late). LogQL `line_format` works for
+making terse lines readable, e.g. firewall blocks from OPNsense's `filterlog`:
+
+```logql
+{appname="filterlog"} |= ",block," | pattern "<_>,<_>,<_>,<_>,<iface>,<_>,<action>,<dir>,<_>,<_>,<_>,<_>,<_>,<_>,<_>,<_>,<proto>,<_>,<src>,<dst>,<sport>,<dport>,<_>" | line_format "{{.action}} {{.dir}} {{.iface}} {{.proto}} {{.src}}:{{.sport}} -> {{.dst}}:{{.dport}}"
+```
+
+The page has no login, so anyone who can open it sees these lines. Keep the queries to what
+is fine on a start page; logs often hold user names and addresses.
+
+Caddy forwards only `GET /loki/api/v1/query_range` to `LOKI_URL`, the same way `/prom` is
+limited. Loki usually has no auth of its own, so this adds no access that the LAN didn't
+already have.
 
 ### Reaching Prometheus
 
@@ -339,6 +389,7 @@ in `Caddyfile`. Caddy then uses its own CA, which you need to trust on your devi
 docker compose logs -f api                                  # request log
 curl -s localhost:8080/api/state | head -c 300; echo        # the saved layout
 curl -s 'localhost:8080/prom/api/v1/query?query=up' | head -c 200; echo
+curl -s 'localhost:8080/loki/api/v1/query_range?query=%7Bjob%3D~%22.%2B%22%7D&limit=1' | head -c 200; echo
 ```
 
 - **Backups:** the `state` volume (`state.json`) is the only thing worth keeping:
@@ -352,14 +403,16 @@ curl -s 'localhost:8080/prom/api/v1/query?query=up' | head -c 200; echo
 - **Prometheus down:** panels, status rows and link badges keep their last good values,
   faded, with "▲ stale since 14:02" (the error is in its tooltip). Health glyphs turn to
   ○ with the same tooltip, and the alerts strip says "alerts unknown". A page opened while
-  Prometheus is down has no old values to show, so it shows the error instead.
+  Prometheus is down has no old values to show, so it shows the error instead. Log panels do
+  the same when Loki stops answering: the lines stay, faded, under "▲ stale since 14:02".
 - **Offline:** if the API is unreachable, the page shows the browser's last copy and retries
   the save every 15 s.
 
 ## Security
 
 By default the page and API have **no authentication**. Anyone who can reach the port can
-change the layout, and can run read-only PromQL queries against your Prometheus. Keep it on
+change the layout, and can run read-only PromQL queries against your Prometheus (and LogQL
+queries against Loki, if `LOKI_URL` is set). Keep it on
 your LAN or VPN, or put auth in front of it (your proxy's SSO, for example).
 
 To keep the page open but protect the layout, turn on the edit password:

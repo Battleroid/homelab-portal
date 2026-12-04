@@ -1,5 +1,6 @@
 // Homelab portal. Static page; state is saved through /api/state (api/server.py),
-// metrics come from Prometheus via /prom (read-only query endpoints only).
+// metrics come from Prometheus via /prom (read-only query endpoints only), log panels
+// read Loki via /loki (query_range only).
 // seed.json (config/seed.json, or the one the discovery sidecar generates) provides the
 // services, default columns, panels, presets and a few settings (title, probe job).
 //
@@ -31,6 +32,13 @@ const PANEL_DEFAULTS = { kind: 'metric', title: '', tone: 'surface', xl: false, 
 // judged ok / warn / bad by thresholds. worse "below": bad when value < bad; "above": value > bad.
 const STATUS_DEFAULTS = { query: '', name_label: '', worse: 'below', warn: '', bad: '', unit: '', decimals: '', rows: 8 };
 const STATUS_KEYS = Object.keys(STATUS_DEFAULTS).concat('customUnit');
+// Log panels (kind "logs"): one tab per stream. place "links" puts the panel in the row of
+// link columns (the cells the last row leaves empty), "panels" in the panel grid.
+const LOG_STREAM_DEFAULTS = { label: 'logs', query: '', limit: 50, source: '' };
+const LOG_LIMIT_MAX = 200;
+const LOG_LOOKBACK_S = 24 * 3600;   // how far back the first fetch looks
+const LOG_OVERLAP_S = 120;          // later fetches re-read this much, for lines that arrive late
+const LOG_KEYS = ['streams', 'place'];
 const tilePx = h => h * ROW_PX - GAP_PX;
 
 // Grid step (layout modal → grid), for both directions. Heights snap so that height + gap is a
@@ -171,6 +179,16 @@ function normPanel(p) {
     for (const k in STATUS_DEFAULTS) if (out[k] === undefined || out[k] === null) out[k] = STATUS_DEFAULTS[k];
     out.worse = out.worse === 'above' ? 'above' : 'below';
     out.rows = Math.min(50, Math.max(1, Math.round(+out.rows) || STATUS_DEFAULTS.rows));
+  }
+  if (out.kind === 'logs') {
+    out.place = out.place === 'panels' ? 'panels' : 'links';
+    if (p.refresh === undefined) out.refresh = 10;
+    out.streams = (Array.isArray(out.streams) ? out.streams : []).filter(st => st && typeof st === 'object').map(st => {
+      const o = Object.assign({}, LOG_STREAM_DEFAULTS, st);
+      o.limit = logLimit(o.limit);
+      return o;
+    });
+    if (!out.streams.length) out.streams = [Object.assign({}, LOG_STREAM_DEFAULTS)];
   }
   return out;
 }
@@ -314,6 +332,7 @@ function renderCols() {
   }).join('');
   $('#showhidden').textContent = 'hidden · ' + state.hidden.length;
   filter();
+  if (state.panels) mountDock();
 }
 
 // The DOM order after a drag becomes the saved order. Hidden links keep their column.
@@ -362,6 +381,12 @@ colsEl.addEventListener('dragend', () => {
 colsEl.addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (!b || locked()) return;
+  const tile = b.closest('.dock .hl-tile');
+  if (tile) {
+    if (b.dataset.act === 'add-panel') openPanelModal(null, tile.dataset.pid);
+    if (b.dataset.act === 'edit-panel') openPanelModal(tile.dataset.pid);
+    return;
+  }
   const sec = b.closest('.hl-col'), ci = +sec.dataset.i;
   if (b.dataset.act === 'edit-link') { e.preventDefault(); openLinkModal(b.closest('li').dataset.id); }
   if (b.dataset.act === 'edit-col') openColumnModal(ci);
@@ -450,6 +475,76 @@ function showStale(e, err, at) {
 }
 function clearStale(e) { delete e.dataset.kind; e.removeAttribute('title'); }
 
+// ---------------------------------------------------------------- loki (log panels)
+const LOKI = '/loki/api/v1/';
+function logLimit(v) { return Math.min(LOG_LIMIT_MAX, Math.max(1, Math.round(+v) || LOG_STREAM_DEFAULTS.limit)); }
+async function loki(path, params, signal) {
+  let r;
+  try { r = await fetch(LOKI + path + '?' + new URLSearchParams(params), { signal, cache: 'no-store' }); }
+  catch (e) { if (e.name === 'AbortError') throw e; throw unreachable('loki not answering'); }
+  const text = await r.text().catch(() => '');
+  let j = null;
+  try { j = JSON.parse(text); } catch (e) { /* loki sends query errors as plain text */ }
+  if (r.status === 404 && j && j.error === 'logs not configured') throw new Error('logs not configured · set LOKI_URL in .env');
+  if (!j && r.status >= 500) throw unreachable('loki not answering (http ' + r.status + ')');
+  if (!r.ok || !j || j.status !== 'success') throw new Error((j && (j.error || j.message)) || text.trim().slice(0, 200) || 'loki: http ' + r.status);
+  return j.data;
+}
+
+// Lines per stream, newest first, kept across repaints and re-renders. Each fetch asks only
+// for what's newer than the newest line held (minus a small overlap; duplicates are dropped).
+const logBufs = new Map();   // key -> { q, src, limit, rows, from, at, err, stale }
+const LOG_SOURCES = ['appname', 'unit', 'container', 'container_name', 'hostname', 'host', 'job'];
+function logSource(labels, pick) {
+  const v = pick ? labels[pick] : (LOG_SOURCES.map(k => labels[k]).find(Boolean) || Object.values(labels)[0]);
+  return String(v || '—').replace(/\.(service|scope|socket|timer)$/, '');
+}
+function logBuf(key, st) {
+  let b = logBufs.get(key);
+  const limit = logLimit(st.limit);
+  if (!b || b.q !== st.query || b.src !== st.source) {
+    b = { q: st.query, src: st.source, limit, rows: [], from: null, at: 0, err: null, stale: null };
+    logBufs.set(key, b);
+  }
+  if (b.limit !== limit) { b.limit = limit; b.rows = b.rows.slice(0, limit); }
+  return b;
+}
+const NS = 1000000n;
+async function fetchLogs(b, signal) {
+  if (!b.q.trim()) throw new Error('no query');
+  const end = BigInt(Date.now()) * NS;
+  const start = b.from === null ? end - BigInt(LOG_LOOKBACK_S) * 1000n * NS : b.from - BigInt(LOG_OVERLAP_S) * 1000n * NS;
+  const d = await loki('query_range', { query: b.q, start: String(start), end: String(end), limit: b.limit, direction: 'backward' }, signal);
+  if (d.resultType !== 'streams') throw new Error('that is a metric query; a log panel needs log lines (no rate(), count_over_time() …)');
+  const seen = new Set(b.rows.map(r => r.key));
+  const fresh = [];
+  for (const s of d.result) {
+    const src = logSource(s.stream || {}, b.src);
+    for (const [t, line] of s.values) {
+      const key = t + ' ' + line;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fresh.push({ ts: BigInt(t), src, line: line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim(), key });
+    }
+  }
+  b.rows = fresh.concat(b.rows).sort((x, y) => (y.ts > x.ts ? 1 : y.ts < x.ts ? -1 : 0)).slice(0, b.limit);
+  b.from = b.rows.length ? b.rows[0].ts : end;
+  b.at = Date.now();
+  b.err = b.stale = null;
+  const kept = new Set(b.rows);
+  return fresh.filter(r => kept.has(r)).length;   // new lines that made it into the list
+}
+function logTime(ts) {
+  const d = new Date(Number(ts / NS));
+  const day = d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString('en-US', { day: 'numeric', month: 'short' }).toLowerCase() + ' ';
+  return day + d.toTimeString().slice(0, 8);
+}
+// level words get the status colors; the word itself says what it is
+const LEVEL_RE = /\b(?:(error|errors|err|fail|failed|failure|fatal|crit|critical|panic|emerg)|(warn|warning|warnings))\b/gi;
+function logLineHTML(line) {
+  return esc(line).replace(LEVEL_RE, (w, bad) => `<b class="${bad ? 'lv-bad' : 'lv-warn'}">${w}</b>`);
+}
+
 // One number (first series) plus, if wanted, its history over the slide's range.
 async function evalSlide(sl, signal) {
   if (!sl.query.trim()) throw new Error('no query');
@@ -529,8 +624,9 @@ function layoutTiles() {
 }
 
 function tileClass(p) {
-  return 'hl-tile' + (p.tone === 'purple' ? ' hl-tile--pop' : '') + (p.kind === 'metric' && p.xl ? ' hl-metric--xl' : '');
+  return 'hl-tile' + (p.tone === 'purple' ? ' hl-tile--pop' : '') + (p.kind === 'metric' && p.xl ? ' hl-metric--xl' : '') + (p.kind === 'logs' ? ' logs' : '');
 }
+const docked = p => p.kind === 'logs' && p.place === 'links';
 
 function slideBody(sl) {
   const bg = sl.chart === 'bg', line = sl.chart === 'line';
@@ -543,10 +639,20 @@ function slideBody(sl) {
 function tileHTML(p, preview) {
   const tone = p.tone === 'purple' || p.tone === 'surface' ? '' : ` data-tone="${esc(p.tone)}"`;
   const name = esc(p.title || (p.slides[0] || {}).label || 'panel');
+  const dock = !preview && docked(p);   // in the row of link columns: fixed height, no drag or resize
   const more = preview ? '' : `<span class="tile-acts"><button class="act" type="button" data-act="add-panel" aria-label="Add a panel after ${name}" title="add a panel after this one">+</button>` +
     `<button class="act" type="button" data-act="edit-panel" aria-label="Edit panel ${name}" title="edit">…</button></span>` +
-    `<span class="tile-resize" data-act="resize" aria-hidden="true" title="drag to resize"></span>`;
-  const attrs = `class="${tileClass(p)}"${tone} data-pid="${esc(p.id)}" style="${sizeStyle(p.w, p.h)}"${preview ? '' : ' draggable="true"'}`;
+    (dock ? '' : `<span class="tile-resize" data-act="resize" aria-hidden="true" title="drag to resize"></span>`);
+  const attrs = `class="${tileClass(p)}"${tone} data-pid="${esc(p.id)}" style="${dock ? `height:${tilePx(p.h)}px` : sizeStyle(p.w, p.h)}"${preview || dock ? '' : ' draggable="true"'}`;
+  if (p.kind === 'logs') {
+    const one = p.streams.length === 1;
+    return `<section ${attrs}>${more}<div class="hl-tile__head">` +
+      (one ? `<span class="hl-label">${esc(p.title || p.streams[0].label)}</span>`
+        : `<div class="tabs logs__tabs" role="tablist" aria-label="${esc(p.title || 'logs')}">${p.streams.map((st, i) => `<button type="button" role="tab" data-stream="${i}" aria-selected="${i === 0}">${esc(st.label)}</button>`).join('')}</div>`) +
+      `<span class="hl-label logs__sum" data-sum></span></div>` +
+      `<input class="input logs__filter" type="search" data-filter placeholder="filter lines" aria-label="Filter log lines" autocomplete="off" spellcheck="false">` +
+      `<span class="hl-tile__err" data-e hidden></span><ol class="logs__rows" data-list aria-live="off"></ol></section>`;
+  }
   if (p.kind === 'checks') {
     return `<section ${attrs}>${more}<div class="hl-tile__head"><span class="hl-label">${esc(p.title || 'checks')}</span><span data-sum></span></div>` +
       `<span class="hl-metric__value"><span data-v>—</span><span class="hl-metric__unit" data-u></span></span>` +
@@ -599,9 +705,11 @@ function runTile(p, tile) {
   stopTile(p.id, tile);
   const rt = { timers: [], abort: new AbortController(), tile };
   runtime.set(p.id + (tile.dataset.preview ? ':preview' : ''), rt);
+  if (p.kind === 'logs') setupLogs(p, tile, rt);
   const tick = async () => {
     if (document.hidden && !tile.dataset.preview) return;
     if (p.kind === 'checks') { paintChecks(p, tile); return; }
+    if (p.kind === 'logs') { await tickLogs(p, tile, rt); return; }
     if (p.kind === 'status') {
       const key = p.id + ':status';
       try {
@@ -685,11 +793,94 @@ function startRotator(tile, rot, rt) {
 function renderPanels() {
   [...runtime.keys()].filter(k => !k.endsWith(':preview')).forEach(k => stopTile(k));
   tilesEl.style.setProperty('--cols', gridCols());
-  tilesEl.innerHTML = state.panels.map(p => tileHTML(p)).join('');
-  state.panels.forEach(p => runTile(p, $(`.hl-tile[data-pid="${CSS.escape(p.id)}"]`, tilesEl)));
+  const grid = state.panels.filter(p => !docked(p));
+  tilesEl.innerHTML = grid.map(p => tileHTML(p)).join('');
+  grid.forEach(p => runTile(p, $(`.hl-tile[data-pid="${CSS.escape(p.id)}"]`, tilesEl)));
+  mountDock();
   // New panels are added from an existing panel's "+"; this footer link only shows when there are none.
   $('#addpanel').hidden = state.panels.length > 0;
   $('#addpanel-sep').hidden = state.panels.length > 0;
+}
+
+// Log panels placed "next to the links" fill the cells the last row of columns leaves empty
+// (a whole row of their own when it's full). renderCols rebuilds the columns, so it calls this too.
+function mountDock() {
+  const ps = state.panels.filter(docked);
+  ps.forEach(p => stopTile(p.id));
+  let dock = $('.dock', colsEl);
+  if (!ps.length) { if (dock) dock.remove(); return; }
+  if (!dock) { dock = document.createElement('div'); dock.className = 'dock'; colsEl.appendChild(dock); }
+  dock.style.setProperty('--span', (3 - state.columns.length % 3) % 3 || 3);
+  dock.innerHTML = ps.map(p => tileHTML(p)).join('');
+  ps.forEach(p => runTile(p, $(`.hl-tile[data-pid="${CSS.escape(p.id)}"]`, dock)));
+}
+
+// ---------------------------------------------------------------- log panels
+const logView = new Map();   // panel id -> { si, filter, open } per viewer, survives re-renders
+function logKey(p, tile, si) { return (tile.dataset.preview ? 'pv:' : '') + p.id + ':' + si; }
+function setupLogs(p, tile, rt) {
+  const v = logView.get(p.id) || { si: 0, filter: '', open: new Set() };
+  if (v.si >= p.streams.length) v.si = 0;
+  if (!tile.dataset.preview) logView.set(p.id, v);
+  rt.view = v;
+  rt.pending = 0;
+  const input = $('[data-filter]', tile);
+  input.value = v.filter;
+  input.addEventListener('input', () => { v.filter = input.value; paintLogs(p, tile, rt, true); });
+  input.addEventListener('keydown', e => { if (e.key === 'Escape' && input.value) { e.stopPropagation(); input.value = v.filter = ''; paintLogs(p, tile, rt, true); } });
+  $$('[data-stream]', tile).forEach(b => b.addEventListener('click', () => {
+    v.si = +b.dataset.stream;
+    $$('[data-stream]', tile).forEach(x => x.setAttribute('aria-selected', String(x === b)));
+    paintLogs(p, tile, rt, true);
+    rt.tick && rt.tick();
+  }));
+  // hold still while the pointer is over the panel; catch up when it leaves
+  tile.addEventListener('mouseenter', () => { rt.paused = true; });
+  tile.addEventListener('mouseleave', () => { rt.paused = false; if (rt.pending) paintLogs(p, tile, rt, true); });
+  $('[data-list]', tile).addEventListener('click', e => {
+    const li = e.target.closest('li[data-k]');
+    if (!li || getSelection().toString()) return;   // selecting text isn't a click
+    if (v.open.has(li.dataset.k)) v.open.delete(li.dataset.k); else v.open.add(li.dataset.k);
+    li.toggleAttribute('data-open');
+  });
+  const si = v.si, b = logBufs.get(logKey(p, tile, si));
+  if (b && b.q === p.streams[si].query) paintLogs(p, tile, rt, true);   // show what's held at once
+}
+async function tickLogs(p, tile, rt) {
+  const si = rt.view.si, st = p.streams[si];
+  const b = logBuf(logKey(p, tile, si), st);
+  try {
+    rt.pending += await fetchLogs(b, rt.abort.signal);
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    if (e.unreachable && b.rows.length) { b.stale = { err: e, at: b.at }; b.err = null; }
+    else { b.err = e; b.stale = null; }
+  }
+  if (rt.view.si === si) paintLogs(p, tile, rt);
+}
+function paintLogs(p, tile, rt, now) {
+  const v = rt.view, st = p.streams[v.si] || p.streams[0];
+  const b = logBufs.get(logKey(p, tile, v.si));
+  const sum = $('[data-sum]', tile), e = $('[data-e]', tile), list = $('[data-list]', tile);
+  if (rt.paused && !now) {
+    if (rt.pending) sum.textContent = `paused · ${rt.pending} new`;
+    return;
+  }
+  rt.pending = 0;
+  const all = b && b.q === st.query ? b.rows : [];
+  const f = v.filter.trim().toLowerCase();
+  const rows = f ? all.filter(r => (r.src + ' ' + r.line).toLowerCase().includes(f)) : all;
+  list.innerHTML = rows.map(r => `<li data-k="${esc(r.key)}"${v.open.has(r.key) ? ' data-open' : ''}>` +
+    `<time class="logs__time" title="${esc(new Date(Number(r.ts / NS)).toString())}">${logTime(r.ts)}</time>` +
+    `<span class="logs__src" title="${esc(r.src)}">${esc(r.src)}</span>` +
+    `<span class="logs__line" title="${esc(r.line.slice(0, 2000))}">${logLineHTML(r.line)}</span></li>`).join('');
+  sum.textContent = !b || (!all.length && (b.err || !b.at)) ? '' : f ? `${rows.length} of ${all.length}` : `${all.length} line${all.length === 1 ? '' : 's'}`;
+  clearStale(e);
+  if (b && b.stale) { tile.dataset.stale = ''; showStale(e, b.stale.err, b.stale.at); return; }
+  delete tile.dataset.stale;
+  if (b && b.err) { e.hidden = false; e.textContent = String(b.err.message || b.err).slice(0, 200); return; }
+  e.hidden = !(b && b.at && !rows.length);
+  e.textContent = f && all.length ? 'no lines match the filter' : 'no lines in the last ' + LOG_LOOKBACK_S / 3600 + 'h';
 }
 
 // The column count follows the page width, so spans are recomputed whenever it changes.
@@ -1247,7 +1438,7 @@ function openPanelModal(pid, afterId) {
     title: existing ? 'edit panel' : 'new panel',
     wide: true,
     body: `<div class="editor"><div class="editor__form" data-form></div>` +
-      `<aside class="editor__preview"><span class="hl-label">preview · live</span><div data-preview></div><span class="field__hint">updates as you type. queries run against prometheus through /prom.</span></aside></div>`,
+      `<aside class="editor__preview"><span class="hl-label">preview · live</span><div data-preview></div><span class="field__hint">updates as you type. queries run through the portal: prometheus at /prom, loki at /loki.</span></aside></div>`,
     foot: (existing ? '<button class="btn btn--danger" type="button" data-do="delete">delete</button><button class="btn" type="button" data-do="dup">duplicate</button>' : '') +
       '<span class="grow"></span><button class="btn" type="button" data-close>cancel</button><button class="btn btn--primary" type="button" data-do="save">save</button>',
     onClose: () => { clearTimeout(pvTimer); stopTile(draft.id, { dataset: { preview: '1' } }); currentEditor = null; },
@@ -1270,18 +1461,20 @@ function openPanelModal(pid, afterId) {
 
   const panelFields = () =>
     `<fieldset class="fieldset"><legend class="hl-label">panel</legend>` +
-    `<div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['status', 'status'], ['checks', 'checks']], draft.kind)}</div>` +
+    `<div class="field"><span class="hl-label">type</span>${seg('kind', [['metric', 'metric'], ['status', 'status'], ['checks', 'checks'], ['logs', 'logs']], draft.kind)}</div>` +
+    (draft.kind === 'logs' ? `<div class="field"><span class="hl-label">place</span>${seg('place', [['links', 'next to the links'], ['panels', 'with the panels']], draft.place)}` +
+      `<span class="field__hint">next to the links: fills the empty cells after the last column (a row of its own when the row is full)</span></div>` : '') +
     `<div class="row">` +
-    field('width', `<input class="input" name="wpx" type="number" min="${MIN_WPX}" step="${snapPx()}" value="${widthPx(draft.w)}">`, 'px at this window width (kept as a share of the row)') +
+    (docked(draft) ? '' : field('width', `<input class="input" name="wpx" type="number" min="${MIN_WPX}" step="${snapPx()}" value="${widthPx(draft.w)}">`, 'px at this window width (kept as a share of the row)')) +
     field('height', `<select class="select" name="h">${heightSteps(draft.h).map(n => opt(n, tilePx(n) + 'px', draft.h)).join('')}</select>`,
       `grid step ${snapPx()}px (layout → grid); or drag a panel's corner`) + `</div>` +
     `<div class="field"><span class="hl-label">color</span>${swatches('tone', TILE_TONES, draft.tone)}<span class="field__hint">purple is the hero tile; the design system keeps one per page, first in the row</span></div>` +
-    `<div class="row">` + field('title', `<input class="input" name="title" value="${esc(draft.title)}" placeholder="${draft.kind === 'metric' ? 'shown when rotating' : draft.kind}">`) +
-    field('refresh', `<select class="select" name="refresh">${REFRESHES.map(r => opt(r, r < 60 ? r + 's' : r / 60 + 'm', draft.refresh)).join('')}</select>`) + `</div>` +
+    `<div class="row">` + field('title', `<input class="input" name="title" value="${esc(draft.title)}" placeholder="${draft.kind === 'metric' ? 'shown when rotating' : draft.kind === 'logs' ? 'shown with one stream; empty = its label' : draft.kind}">`) +
+    field('refresh', `<select class="select" name="refresh">${(draft.kind === 'logs' ? [5].concat(REFRESHES) : REFRESHES).map(r => opt(r, r < 60 ? r + 's' : r / 60 + 'm', draft.refresh)).join('')}</select>`) + `</div>` +
     (draft.kind === 'metric'
       ? `<div class="row"><div class="field"><span class="hl-label">number size</span>${seg('xl', [['0', 'regular'], ['1', 'big']], draft.xl ? '1' : '0')}</div>` +
         (draft.slides.length > 1 ? field('rotate every', `<select class="select" name="rotate">${[5, 6, 7, 8, 10, 15].map(r => opt(r, r + 's', draft.rotate)).join('')}</select>`) : '') + `</div>`
-      : draft.kind === 'status' ? ''
+      : draft.kind === 'status' || draft.kind === 'logs' ? ''
       : field('only probes matching', `<input class="input" name="filter" value="${esc(draft.filter)}" placeholder="regex on the url, e.g. lan|git">`, 'blackbox https probes; empty = all of them')) +
     `</fieldset>`;
 
@@ -1329,14 +1522,40 @@ function openPanelModal(pid, afterId) {
       `</div></fieldset>`;
   };
 
+  const logsFields = () => {
+    if (draft.kind !== 'logs') return '';
+    const st = draft.streams[si] || draft.streams[0];
+    return `<fieldset class="fieldset"><legend class="hl-label">${draft.streams.length > 1 ? 'streams · tabs in one panel' : 'stream'}</legend>` +
+      `<div class="tabs" role="tablist">${draft.streams.map((x, i) => `<button type="button" role="tab" data-ltab="${i}" aria-selected="${i === si}" title="${esc(x.label)}">${i + 1}</button>`).join('')}` +
+      `<button type="button" data-ltab="add" title="add a stream (shown as tabs)">+</button>` +
+      (draft.streams.length > 1 ? `<span class="grow"></span><button class="btn btn--sm btn--danger" type="button" data-do="rmstream">remove stream ${si + 1}</button>` : '') + `</div>` +
+      field('label', `<input class="input" name="l_label" value="${esc(st.label)}" placeholder="errors">`, 'the tab name') +
+      field('logql', `<textarea class="textarea" name="l_query" spellcheck="false" placeholder="{job=&quot;syslog&quot;} |~ &quot;(?i)error|fail&quot;">${esc(st.query)}</textarea>`,
+        '<span data-qhint>a log query; newest lines first</span>') +
+      `<div class="row">` +
+      field('lines kept', `<input class="input" name="l_limit" type="number" min="1" max="${LOG_LIMIT_MAX}" value="${esc(st.limit)}">`, `at most ${LOG_LIMIT_MAX}`) +
+      field('source label', `<input class="input" name="l_source" value="${esc(st.source)}" placeholder="auto">`, 'shown before each line; auto = appname, unit, container, hostname or job') +
+      `</div><p class="field__hint">anyone who can open the page sees these lines: filter out what shouldn't be on a start page (user names, addresses).</p></fieldset>`;
+  };
+
   const draw = () => {
-    form.innerHTML = panelFields() + slideFields() + statusFields();
+    form.innerHTML = panelFields() + slideFields() + statusFields() + logsFields();
     bindSeg(form, 'kind', v => {
       draft.kind = v;
+      si = 0;
       if (v === 'metric' && !draft.slides.length) draft.slides = [Object.assign({}, SLIDE_DEFAULTS)];
       if (v === 'status') Object.assign(draft, normPanel(Object.assign({ query: 'up', name_label: 'job', bad: 1 }, draft, { kind: 'status' })));
+      if (v === 'logs') { Object.assign(draft, normPanel(Object.assign({}, draft, { kind: 'logs', h: Math.max(draft.h, 40), refresh: draft.refresh === 30 ? 10 : draft.refresh }))); }
       draw(); preview(true);
     });
+    bindSeg(form, 'place', v => { draft.place = v; draw(); preview(true); });
+    $$('[data-ltab]', form).forEach(b => b.addEventListener('click', () => {
+      if (b.dataset.ltab === 'add') { draft.streams.push(Object.assign({}, LOG_STREAM_DEFAULTS)); si = draft.streams.length - 1; }
+      else si = +b.dataset.ltab;
+      draw(); preview(true);
+    }));
+    const rms = $('[data-do="rmstream"]', form);
+    if (rms) rms.addEventListener('click', () => { draft.streams.splice(si, 1); si = Math.max(0, si - 1); draw(); preview(true); });
     bindSeg(form, 'worse', v => { draft.worse = v; draw(); preview(true); });
     bindSeg(form, 'xl', v => { draft.xl = v === '1'; preview(true); });
     bindSeg(form, 'tone', v => { draft.tone = v; preview(true); });
@@ -1355,6 +1574,15 @@ function openPanelModal(pid, afterId) {
   form.addEventListener('input', e => {
     const t = e.target, n = t.name, sl = draft.slides[si];
     if (!n) return;
+    if (draft.kind === 'logs' && n.startsWith('l_')) {
+      const st = draft.streams[si];
+      if (n === 'l_query') { st.query = t.value; testQuery(); }
+      else if (n === 'l_limit') st.limit = t.value;
+      else if (n === 'l_label') { st.label = t.value; const tab = $(`[data-ltab="${si}"]`, form); if (tab) tab.title = t.value; }
+      else if (n === 'l_source') st.source = t.value.trim();
+      preview(n === 'l_label');
+      return;
+    }
     if (draft.kind === 'status' && /^(s_|name_label$|rows$|warn$|bad$)/.test(n)) {
       if (n === 's_query') { draft.query = t.value; testQuery(); }
       else if (n === 's_unit') {
@@ -1407,6 +1635,24 @@ function openPanelModal(pid, afterId) {
     qTimer = setTimeout(async () => {
       if (qAbort) qAbort.abort();
       qAbort = new AbortController();
+      if (draft.kind === 'logs') {
+        const st = draft.streams[si];
+        if (!st.query.trim()) { hint.parentElement.dataset.state = ''; hint.textContent = 'a log query; newest lines first'; return; }
+        try {
+          const end = BigInt(Date.now()) * NS;
+          const d = await loki('query_range', { query: st.query, start: String(end - BigInt(LOG_LOOKBACK_S) * 1000n * NS), end: String(end), limit: logLimit(st.limit), direction: 'backward' }, qAbort.signal);
+          if (d.resultType !== 'streams') { hint.parentElement.dataset.state = 'error'; hint.textContent = 'a metric query; a log panel needs log lines'; return; }
+          const n = d.result.reduce((a, s) => a + s.values.length, 0);
+          const labels = [...new Set(d.result.flatMap(s => Object.keys(s.stream || {})))].sort();
+          hint.parentElement.dataset.state = n ? 'ok' : 'error';
+          hint.textContent = n ? `${n >= logLimit(st.limit) ? n + '+' : n} lines in the last ${LOG_LOOKBACK_S / 3600}h · labels: ${labels.join(', ') || 'none'}` : `no lines in the last ${LOG_LOOKBACK_S / 3600}h`;
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+          hint.parentElement.dataset.state = 'error';
+          hint.textContent = String(e.message || e);
+        }
+        return;
+      }
       if (draft.kind === 'status') {
         if (!draft.query.trim()) { hint.parentElement.dataset.state = ''; hint.textContent = 'an instant vector; each series becomes a row'; return; }
         try {
@@ -1446,7 +1692,8 @@ function openPanelModal(pid, afterId) {
       draft.slides.forEach(sl => { sl.scale = Number(sl.scale) || 1; sl.baseline = sl.baseline === '' || Number.isNaN(+sl.baseline) ? '' : +sl.baseline; });
       if (draft.kind !== 'metric') draft.slides = [];
       if (draft.kind !== 'status') STATUS_KEYS.forEach(k => delete draft[k]);
-      else Object.assign(draft, normPanel(draft));
+      if (draft.kind !== 'logs') LOG_KEYS.forEach(k => delete draft[k]);
+      if (draft.kind === 'status' || draft.kind === 'logs') Object.assign(draft, normPanel(draft));
       const after = state.panels.findIndex(p => p.id === afterId);
       if (i >= 0) state.panels[i] = draft;
       else if (after >= 0) state.panels.splice(after + 1, 0, draft);

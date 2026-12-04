@@ -78,6 +78,41 @@ a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
 .hl-col__form { border-top: 1px solid var(--line); }
 .hl-col__form button[type="submit"] { display: none; }
 
+/* ---- log panel: newest line first; time · source · line, one line each (click a row for
+   the whole line). Placed next to the links it fills the cells the last row of columns
+   leaves empty (portal.js sets --span). ---- */
+.cols > .dock { grid-column: span var(--span, 3); display: grid; gap: var(--space-4); align-content: start; min-width: 0; }
+.hl-tile.logs { min-height: 0; padding: var(--space-4) var(--space-4) var(--space-3); }
+.hl-tile.logs > :not(.logs__rows) { flex: none; }
+.logs .hl-tile__head { min-height: 28px; padding-right: 56px; }
+.is-locked .logs .hl-tile__head { padding-right: 0; }
+.tabs.logs__tabs { gap: var(--space-1); min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.logs__tabs button { flex: none; }
+.logs__tabs button { height: 24px; }
+.logs__sum { white-space: nowrap; }
+.logs__filter.input { height: 28px; padding: 0 var(--space-2); font-size: 12px; flex: none; }
+.logs__rows {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none;
+  font-family: var(--font-mono); font-size: 12px; line-height: 16px;
+}
+.logs__rows > li {
+  display: grid; grid-template-columns: auto minmax(0, 11ch) minmax(0, 1fr); gap: var(--space-3);
+  padding: 3px var(--space-1); border-top: 1px solid var(--line); cursor: pointer;
+}
+.logs__rows > li:first-child { border-top: 0; }
+.logs__rows > li:hover { background: var(--surface-sunk); }
+.logs__time { color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.logs__src { color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.logs__line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.logs__rows > li[data-open] .logs__line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.lv-bad, .lv-warn { font-weight: 600; }
+.lv-bad { color: var(--down); }
+.lv-warn { color: var(--warn); }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) :is(.logs__time, .logs__src, .lv-bad, .lv-warn) { color: inherit; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .logs__rows > li { border-top-color: currentColor; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .logs__rows > li:hover { background: transparent; text-decoration: underline; }
+.hl-tile[data-stale] .logs__rows { opacity: 0.45; }
+
 /* ---- locked layout: editing controls are gone, links and live data still work ---- */
 .is-locked :is(.act, .hl-col__plus, .tile-resize, .hl-col__form, .edit-only) { display: none !important; }
 .is-locked .hl-col__head button[data-act="edit-col"] { pointer-events: none; }
@@ -173,7 +208,7 @@ a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
 
 /* editor layout: form left, live preview right */
 .editor { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: var(--space-6); align-items: start; }
-.editor__preview { position: sticky; top: 0; display: grid; gap: var(--space-2); }
+.editor__preview { position: sticky; top: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
 .editor__preview .hl-tile:hover { transform: none; }
 .editor__form { display: grid; gap: var(--space-4); }
 .fieldset { display: grid; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-md); margin: 0; min-width: 0; }
@@ -247,6 +282,7 @@ a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
 @media (max-width: 900px) {
   .page { padding: var(--space-6) 20px var(--space-8); }
   .cols { grid-template-columns: minmax(0, 1fr); }
+  .cols > .dock { grid-column: auto; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles .hl-tile { grid-column: span var(--w2, 1); }
   .tile-resize { display: none; }
@@ -257,6 +293,8 @@ a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
   .page { padding: var(--space-6) var(--space-4) var(--space-8); }
   .tiles { grid-template-columns: minmax(0, 1fr); }
   .tiles .hl-tile { grid-column: auto; }
+  .logs__rows > li { grid-template-columns: auto minmax(0, 1fr); row-gap: 0; }
+  .logs__rows > li .logs__line { grid-column: 1 / -1; }
   .hl-metric--xl .hl-metric__value { font-size: 52px; line-height: 56px; }
   .head .clock { display: none; }
   /* the two switches don't fit beside the title: both keep to the right, the theme on a second line */
