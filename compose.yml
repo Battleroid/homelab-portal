@@ -1,7 +1,7 @@
 name: portal
 
 services:
-  # Caddy: serves site/, routes /api to the state API and /prom to Prometheus.
+  # Caddy: serves site/, routes /api to the state API, /prom to Prometheus, /loki to Loki.
   web:
     image: caddy:2.11.9-alpine
     restart: unless-stopped
@@ -10,6 +10,10 @@ services:
     environment:
       PORTAL_ADDRESS: ${PORTAL_ADDRESS:-:80}
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      LOKI_URL: ${LOKI_URL:-}
+      PORTAL_EDIT_AUTH: ${PORTAL_EDIT_AUTH:-off}
+      PORTAL_EDIT_USER: ${PORTAL_EDIT_USER:-admin}
+      PORTAL_EDIT_HASH: ${PORTAL_EDIT_HASH:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./site:/srv/site:ro

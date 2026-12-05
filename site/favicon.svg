@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- "~/" from the header, in the dark theme's accent on a dark tile so it reads on light and dark tabs -->
+  <rect width="32" height="32" rx="7" fill="#171920"/>
+  <g fill="none" stroke="#6ef6e3" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4.5 18 C6.5 14 9 14 11 16.5 S15.5 19 17.5 15"/>
+    <path d="M27 6.5 L21 25.5"/>
+  </g>
+</svg>

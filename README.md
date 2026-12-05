@@ -48,6 +48,10 @@ with no restart needed.
 | `PORTAL_PORT` | `8080` | host port |
 | `PORTAL_ADDRESS` | `:80` | Caddy site address. `:80` means plain HTTP on any hostname. Use a hostname for automatic HTTPS (see [TLS](#tls)) |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | your Prometheus as the `web` container sees it, e.g. `http://192.168.1.10:9090` |
+| `LOKI_URL` | | your Loki, for [log panels](#log-panels), e.g. `http://192.168.1.11:3100`. Unset: log panels say "logs not configured" |
+| `PORTAL_EDIT_AUTH` | `off` | `on` asks for a password to change the layout (see [Security](#security)) |
+| `PORTAL_EDIT_USER` | `admin` | user name for that password |
+| `PORTAL_EDIT_HASH` | | bcrypt hash of the password, in single quotes |
 
 ### `config/seed.json`
 
@@ -61,6 +65,7 @@ links, panels) is whatever was last saved in the page.
   "v": 1,
   "settings": {
     "title": "homelab",            // header and tab title
+    "favicon": "",                 // tab icon URL; empty = the built-in ~/ mark (site/favicon.svg)
     "probe_job": "probe_https",    // blackbox job for health glyphs; "" turns probes off
     "default_group": "apps"        // column for services without a group
   },
@@ -88,6 +93,11 @@ panels and presets assume [node_exporter](https://github.com/prometheus/node_exp
 presets assume cAdvisor, smartctl_exporter, the NUT exporter, or Caddy metrics. Delete the
 ones you don't have.
 
+The tab icon is `site/favicon.svg`, the header's `~/` mark on a dark tile so it shows on
+light and dark tabs. To use your own, set `settings.favicon` to any URL the browser can
+load: a path under `site/`, another host, or a `data:` URL. Browsers cache icons hard, so a
+change may only show after a reload or a new tab.
+
 ### Health glyphs (optional)
 
 A link's glyph is `probe_success{job="<probe_job>"}` for the probe whose `instance` label is
@@ -108,6 +118,122 @@ Prometheus scrape config looks like this:
 
 The **checks** panel rolls up every probe in that job, optionally filtered by a regex. If
 you don't run blackbox, set `"probe_job": ""` and remove the `checks` panel.
+
+### Alerts strip
+
+A line under the header that only appears while something is wrong. Set it in `settings`:
+
+```jsonc
+"settings": {
+  "alert_query": "count(up == 0)",                    // shown while this sums to more than 0
+  "alert_url": "https://grafana.example.lan/alerting/list",  // optional: the strip links here
+  "alert_text": "{n} targets down"                    // optional; default "{n} alerts firing"
+}
+```
+
+Any PromQL that counts problems works, e.g. `sum(ALERTS{alertstate="firing"})` if Prometheus
+evaluates alert rules, or a firing-alerts gauge from Grafana's own metrics. It's checked
+every minute. If the query fails or Prometheus doesn't answer, the strip says "alerts
+unknown" with the error, so it never looks like an all-clear.
+
+### Link badges
+
+A service can show one small live value next to its link: players online, download speed,
+UPS battery, guest CPU. Add a `badge` to it in the seed:
+
+```jsonc
+{
+  "id": "mc.example.lan", "name": "Minecraft", "url": "https://mc.example.lan/", "group": "apps",
+  "badge": {
+    "query": "sum(minecraft_players_online)",  // the first value it returns is shown
+    "unit": "online",            // a panel unit ("%", "bytes/s", "°C", ...) or any word
+    "decimals": 0,               // optional; default: auto
+    "label": "players online"    // optional tooltip
+  }
+}
+```
+
+Every badge on the page is fetched in one Prometheus request each minute. If one query is
+broken, the others still show and that badge shows `—` with the error as its tooltip. From
+Docker labels, use `portal.badge.query`, `portal.badge.unit`, and so on. From Ansible, put
+`badge` in a `portal_links` / `portal_services` entry, or set `portal_badge` on a host.
+
+### Status panels
+
+A status panel (`"kind": "status"`) shows one row per series of a PromQL query, each marked
+ok, warn or bad by two thresholds, worst first. The header counts what isn't ok. Good uses
+are scrape targets (`up`), guests up or down, backup age per host, a UPS on battery, and pool
+health.
+
+```jsonc
+{
+  "id": "targets",
+  "kind": "status",
+  "title": "scrape targets",
+  "query": "min by (job) (up)",  // an instant vector; each series is a row
+  "name_label": "job",           // the row name. Default: instance, then job
+  "worse": "below",              // "below": bad when value < bad. "above": bad when value > bad
+  "warn": "",                    // optional; "" skips it
+  "bad": 1,
+  "unit": "",                    // same units as metric panels ("bytes", "duration", "%", ...)
+  "decimals": 0,
+  "rows": 8,                     // at most this many rows; fewer if the panel is short
+  "w": 0.25, "h": 32, "refresh": 60
+}
+```
+
+Rows that don't fit are summed up in a last `+n more` row. Since the worst rows come first,
+the hidden ones are never worse than the ones shown. In the page, **…** → type **status**
+gives the same fields, and the query hint lists the labels you can name rows by.
+
+### Log panels
+
+A log panel (`"kind": "logs"`) shows recent lines from Loki, newest first, and polls for new
+ones every few seconds. Each stream is a LogQL query and becomes a tab. A row is the time, a
+short source (a label such as `appname`, `unit` or `hostname`) and the line, cut to one row;
+click a row for the whole line. Level words (error, fail, warn, …) are colored. The box at
+the top filters the lines in the browser. While the pointer is over the panel it holds still
+and counts what arrived ("paused · 3 new").
+
+```jsonc
+{
+  "id": "logs",
+  "kind": "logs",
+  "title": "logs",            // shown when there is one stream; tabs otherwise
+  "place": "links",           // "links": next to the link columns (below). "panels": in the panel grid
+  "h": 44, "refresh": 10,     // height in grid rows (8px each), seconds between polls
+  "streams": [
+    {
+      "label": "errors",                                            // the tab name
+      "query": "{job=\"syslog\"} |~ \"(?i)error|fail\"",            // a log query, not a metric query
+      "limit": 50,                                                  // lines kept; at most 200
+      "source": ""                                                  // label shown per line; "" = appname, unit, container, hostname or job
+    },
+    { "label": "backups", "query": "{unit=\"pvescheduler.service\"} |= \"Backup\"", "source": "unit" }
+  ]
+}
+```
+
+With `"place": "links"` the panel sits in the grid of link columns and takes the cells the
+last row leaves empty: with four columns, the two next to the fourth. If the last row is
+full it gets a row of its own. Its width follows from that, and its height is `h`. With
+`"place": "panels"` it's an ordinary panel you can drag and resize. In the page, **…** →
+type **logs** gives the same fields, and the query hint lists the labels a stream has.
+
+The first fetch looks back 24 hours; later ones ask only for lines newer than the newest one
+shown (with a two-minute overlap for lines that arrive late). LogQL `line_format` works for
+making terse lines readable, e.g. firewall blocks from OPNsense's `filterlog`:
+
+```logql
+{appname="filterlog"} |= ",block," | pattern "<_>,<_>,<_>,<_>,<iface>,<_>,<action>,<dir>,<_>,<_>,<_>,<_>,<_>,<_>,<_>,<_>,<proto>,<_>,<src>,<dst>,<sport>,<dport>,<_>" | line_format "{{.action}} {{.dir}} {{.iface}} {{.proto}} {{.src}}:{{.sport}} -> {{.dst}}:{{.dport}}"
+```
+
+The page has no login, so anyone who can open it sees these lines. Keep the queries to what
+is fine on a start page; logs often hold user names and addresses.
+
+Caddy forwards only `GET /loki/api/v1/query_range` to `LOKI_URL`, the same way `/prom` is
+limited. Loki usually has no auth of its own, so this adds no access that the LAN didn't
+already have.
 
 ### Reaching Prometheus
 
@@ -156,6 +282,7 @@ Containers are picked up from the labels you probably already have:
 | `portal.group=apps` | column id (default: `settings.default_group`) |
 | `portal.mono=gt` | monogram |
 | `portal.probed=false` | no health glyph |
+| `portal.badge.query=...` | a [link badge](#link-badges) (plus `.unit`, `.decimals`, `.label`) |
 | `portal.enable=false` | leave this container off the page |
 
 For example, in another stack's compose file:
@@ -268,6 +395,7 @@ in `Caddyfile`. Caddy then uses its own CA, which you need to trust on your devi
 docker compose logs -f api                                  # request log
 curl -s localhost:8080/api/state | head -c 300; echo        # the saved layout
 curl -s 'localhost:8080/prom/api/v1/query?query=up' | head -c 200; echo
+curl -s 'localhost:8080/loki/api/v1/query_range?query=%7Bjob%3D~%22.%2B%22%7D&limit=1' | head -c 200; echo
 ```
 
 - **Backups:** the `state` volume (`state.json`) is the only thing worth keeping:
@@ -278,14 +406,38 @@ curl -s 'localhost:8080/prom/api/v1/query?query=up' | head -c 200; echo
   with `docker compose kill -s HUP api`, and page changes are live right away.
 - **Concurrent edits:** saves are conditional (ETag). If another browser saved in between,
   the page loads that version instead of overwriting it, and says so in the footer.
+- **Prometheus down:** panels, status rows and link badges keep their last good values,
+  faded, with "▲ stale since 14:02" (the error is in its tooltip). Health glyphs turn to
+  ○ with the same tooltip, and the alerts strip says "alerts unknown". A page opened while
+  Prometheus is down has no old values to show, so it shows the error instead. Log panels do
+  the same when Loki stops answering: the lines stay, faded, under "▲ stale since 14:02".
 - **Offline:** if the API is unreachable, the page shows the browser's last copy and retries
   the save every 15 s.
 
 ## Security
 
-The page and API have **no authentication**. Anyone who can reach the port can change the
-layout, and can run read-only PromQL queries against your Prometheus. Keep it on your LAN or
-VPN, or put auth in front of it (`basic_auth` in the Caddyfile, or your proxy's SSO).
+By default the page and API have **no authentication**. Anyone who can reach the port can
+change the layout, and can run read-only PromQL queries against your Prometheus (and LogQL
+queries against Loki, if `LOKI_URL` is set). Keep it on
+your LAN or VPN, or put auth in front of it (your proxy's SSO, for example).
+
+To keep the page open but protect the layout, turn on the edit password:
+
+```bash
+docker compose run --rm --no-deps web caddy hash-password    # type the password twice
+```
+
+```bash
+# .env
+PORTAL_EDIT_AUTH=on
+PORTAL_EDIT_HASH='$2a$14$...'      # the printed hash, in single quotes
+```
+
+Then run `docker compose up -d`. Viewing and the metric panels need nothing. Every change to
+the layout (including the **edit | locked** switch and imports) makes the browser ask for the
+password once per session. A cancelled prompt leaves "not saved · needs the edit password" in
+the footer. `PORTAL_EDIT_AUTH=on` with no hash stops Caddy from starting, so a missing hash
+can't silently leave the layout open.
 Everything in `site/` and `seed.json` is visible to whoever can open the page, so don't put
 secrets there.
 

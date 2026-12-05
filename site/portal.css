@@ -35,6 +35,37 @@ body { min-height: 100vh; }
 .hl-links > li { position: relative; }
 .hl-link { padding-right: 56px; }
 .hl-links .hl-status--glyph { position: absolute; right: var(--space-4); top: 50%; transform: translateY(-50%); pointer-events: none; }
+/* ---- alerts strip: under the header while settings.alert_query is above 0 ---- */
+.alert-strip[hidden] { display: none; }
+.alert-strip__link {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface); color: inherit; text-decoration: none;
+  border: 1px solid var(--line); border-left: 4px solid var(--down); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+.alert-strip[data-state="unknown"] .alert-strip__link { border-left-color: var(--info); }
+.alert-strip .hl-status { font-size: 13px; font-weight: 600; }
+.alert-strip[data-state="unknown"] .hl-status { font-weight: 400; overflow-wrap: anywhere; }
+.alert-strip__go { font-family: var(--font-mono); font-size: 12px; line-height: 16px; color: var(--ink-muted); }
+a.alert-strip__link:hover .alert-strip__go { color: var(--accent); }
+
+/* link badge: a small live value in the row's third column, left of the glyph */
+.hl-link__badge {
+  font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums;
+  color: var(--ink-muted); white-space: nowrap; max-width: 12ch; overflow: hidden; text-overflow: ellipsis;
+}
+.hl-link:hover .hl-link__badge { color: var(--ink); }
+
+/* ---- stale data: Prometheus stopped answering; the last good values stay, faded, and the
+   note under them says since when (▲ + words, not just the fade) ---- */
+.hl-tile [data-stale] :is(.hl-metric__value, .hl-spark),
+.hl-tile[data-stale] :is(.hl-metric__value, .hl-checks) { opacity: 0.45; }
+:is(.hl-tile__err, .hl-metric__delta)[data-kind="stale"] { color: var(--warn); }
+:is(.hl-tile__err, .hl-metric__delta)[data-kind="stale"]::before { content: "▲ "; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .hl-metric__delta[data-kind="stale"] { color: inherit; }
+.hl-link__badge[data-stale] { opacity: 0.55; }
+.hl-link__badge[data-stale]::after { content: " ?"; }
 .hl-links:empty::after { content: "drop links here"; display: block; padding: var(--space-3) var(--space-2); font-family: var(--font-mono); font-size: 12px; color: var(--ink-muted); }
 .hl-col__head button { font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 .hl-col__head button:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -46,6 +77,41 @@ body { min-height: 100vh; }
 .hl-col__head .hl-col__plus:hover, .hl-col__head .hl-col__plus:focus-visible { opacity: 1; text-decoration: none; background: rgba(255, 255, 255, 0.35); }
 .hl-col__form { border-top: 1px solid var(--line); }
 .hl-col__form button[type="submit"] { display: none; }
+
+/* ---- log panel: newest line first; time · source · line, one line each (click a row for
+   the whole line). Placed next to the links it fills the cells the last row of columns
+   leaves empty (portal.js sets --span). ---- */
+.cols > .dock { grid-column: span var(--span, 3); display: grid; gap: var(--space-4); align-content: start; min-width: 0; }
+.hl-tile.logs { min-height: 0; padding: var(--space-4) var(--space-4) var(--space-3); }
+.hl-tile.logs > :not(.logs__rows) { flex: none; }
+.logs .hl-tile__head { min-height: 28px; padding-right: 56px; }
+.is-locked .logs .hl-tile__head { padding-right: 0; }
+.tabs.logs__tabs { gap: var(--space-1); min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.logs__tabs button { flex: none; }
+.logs__tabs button { height: 24px; }
+.logs__sum { white-space: nowrap; }
+.logs__filter.input { height: 28px; padding: 0 var(--space-2); font-size: 12px; flex: none; }
+.logs__rows {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none;
+  font-family: var(--font-mono); font-size: 12px; line-height: 16px;
+}
+.logs__rows > li {
+  display: grid; grid-template-columns: auto minmax(0, 11ch) minmax(0, 1fr); gap: var(--space-3);
+  padding: 3px var(--space-1); border-top: 1px solid var(--line); cursor: pointer;
+}
+.logs__rows > li:first-child { border-top: 0; }
+.logs__rows > li:hover { background: var(--surface-sunk); }
+.logs__time { color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.logs__src { color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.logs__line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.logs__rows > li[data-open] .logs__line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.lv-bad, .lv-warn { font-weight: 600; }
+.lv-bad { color: var(--down); }
+.lv-warn { color: var(--warn); }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) :is(.logs__time, .logs__src, .lv-bad, .lv-warn) { color: inherit; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .logs__rows > li { border-top-color: currentColor; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .logs__rows > li:hover { background: transparent; text-decoration: underline; }
+.hl-tile[data-stale] .logs__rows { opacity: 0.45; }
 
 /* ---- locked layout: editing controls are gone, links and live data still work ---- */
 .is-locked :is(.act, .hl-col__plus, .tile-resize, .hl-col__form, .edit-only) { display: none !important; }
@@ -114,6 +180,12 @@ body { min-height: 100vh; }
 .hl-tile__err::before { content: "✕ "; }
 .hl-metric__value [data-v] { white-space: nowrap; }
 
+/* ---- status panel rows: long series names are cut, the value keeps its width ---- */
+.hl-checks--status li > .hl-status { min-width: 0; }
+.hl-checks__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hl-checks--status li > span:last-child { flex: none; white-space: nowrap; }
+.hl-tile:is(.hl-tile--pop, [data-tone="teal"], [data-tone="yellow"], [data-tone="pink"]) .hl-checks--status li span:last-child { color: inherit; }
+
 
 /* ---- modal ---- */
 .hl-modal {
@@ -136,7 +208,7 @@ body { min-height: 100vh; }
 
 /* editor layout: form left, live preview right */
 .editor { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: var(--space-6); align-items: start; }
-.editor__preview { position: sticky; top: 0; display: grid; gap: var(--space-2); }
+.editor__preview { position: sticky; top: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
 .editor__preview .hl-tile:hover { transform: none; }
 .editor__form { display: grid; gap: var(--space-4); }
 .fieldset { display: grid; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-md); margin: 0; min-width: 0; }
@@ -210,6 +282,7 @@ body { min-height: 100vh; }
 @media (max-width: 900px) {
   .page { padding: var(--space-6) 20px var(--space-8); }
   .cols { grid-template-columns: minmax(0, 1fr); }
+  .cols > .dock { grid-column: auto; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles .hl-tile { grid-column: span var(--w2, 1); }
   .tile-resize { display: none; }
@@ -220,10 +293,23 @@ body { min-height: 100vh; }
   .page { padding: var(--space-6) var(--space-4) var(--space-8); }
   .tiles { grid-template-columns: minmax(0, 1fr); }
   .tiles .hl-tile { grid-column: auto; }
+  .logs__rows > li { grid-template-columns: auto minmax(0, 1fr); row-gap: 0; }
+  .logs__rows > li .logs__line { grid-column: 1 / -1; }
   .hl-metric--xl .hl-metric__value { font-size: 52px; line-height: 56px; }
   .head .clock { display: none; }
-  .head .lock { margin-left: auto; }
+  /* the two switches don't fit beside the title: both keep to the right, the theme on a second line */
+  .head .lock, .head .theme { margin-left: auto; }
   .hl-modal__body, .hl-modal__head, .hl-modal__foot { padding-left: var(--space-4); padding-right: var(--space-4); }
+  /* footer buttons wrap instead of pushing "save" off the screen */
+  .hl-modal__foot { flex-wrap: wrap; }
+  .hl-modal__foot .btn--primary { margin-left: auto; }
+  .alert-strip__link { padding: var(--space-2) var(--space-3); }
 }
-@media (hover: none) { .act, .hl-col__head .hl-col__plus { opacity: 1; } .tile-resize { display: none; } }
+.seg button { white-space: nowrap; }
+@media (hover: none) {
+  .act, .hl-col__head .hl-col__plus { opacity: 1; }
+  .tile-resize { display: none; }
+  /* touch screens: the keyboard shortcuts and drag hints don't apply */
+  .foot > .hl-keys { display: none; }
+}
 @media (prefers-reduced-motion: reduce) { .btn, .act { transition: none; } }
