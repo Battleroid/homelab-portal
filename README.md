@@ -65,6 +65,7 @@ links, panels) is whatever was last saved in the page.
   "v": 1,
   "settings": {
     "title": "homelab",            // header and tab title
+    "favicon": "",                 // tab icon URL; empty = the built-in ~/ mark (site/favicon.svg)
     "probe_job": "probe_https",    // blackbox job for health glyphs; "" turns probes off
     "default_group": "apps"        // column for services without a group
   },
@@ -91,6 +92,11 @@ links, panels) is whatever was last saved in the page.
 panels and presets assume [node_exporter](https://github.com/prometheus/node_exporter). A few
 presets assume cAdvisor, smartctl_exporter, the NUT exporter, or Caddy metrics. Delete the
 ones you don't have.
+
+The tab icon is `site/favicon.svg`, the header's `~/` mark on a dark tile so it shows on
+light and dark tabs. To use your own, set `settings.favicon` to any URL the browser can
+load: a path under `site/`, another host, or a `data:` URL. Browsers cache icons hard, so a
+change may only show after a reload or a new tab.
 
 ### Health glyphs (optional)
 

@@ -267,6 +267,11 @@ async function boot() {
   const settings = seed.settings || {};
   if (typeof settings.probe_job === 'string') PROBE_JOB = settings.probe_job.replace(/["\\]/g, '');
   if (settings.title) { document.title = settings.title; $('.head .hl-title').textContent = settings.title; }
+  if (typeof settings.favicon === 'string' && settings.favicon.trim()) {
+    const icon = $('link[rel="icon"]');
+    icon.removeAttribute('type');
+    icon.href = settings.favicon.trim();
+  }
   let online = true;
   try {
     if (!(await loadRemote())) state = store.get(CACHE_KEY) || freshState();
